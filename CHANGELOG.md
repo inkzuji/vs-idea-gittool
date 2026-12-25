@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.2
+
+- Hide deleted upstream branches in the Commit and Git Log views after pruning, including rows shared across repositories.
+- Confirm branch deletions in one native dialog without opening editor tabs. Batch remote deletions, report partial failures, and allow restoring deleted local branches.
+
 ## 0.5.1
 
 - Git log: drag a column sideways on the rows to move it, e.g. Date and Author before the graph and message, like IntelliJ; View Options ▸ Columns ▸ *Reset Column Order* restores the default (#41).
