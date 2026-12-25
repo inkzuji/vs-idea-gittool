@@ -1,6 +1,15 @@
 // Rows of the Branches tab (IntelliJ's GitBranchesTreePopup as a flat, expandable list). Pure functions, shared by
 // the webview and the tests. Keep this file free of imports other than types.
 import type { ActionItem, BranchesRepo, BranchesState, BranchRef } from './branchesProtocol';
+import type { Ref } from './types';
+
+type Tracking = Pick<Ref, 'upstream' | 'upstreamGone'>;
+
+/** Git retains the configured upstream after pruning. Only show a live target shared by every repo. */
+export function displayUpstream(ref: Tracking, all?: readonly Tracking[]): string | undefined {
+  if (!ref.upstream || ref.upstreamGone) return undefined;
+  return all?.some(r => r.upstreamGone || r.upstream !== ref.upstream) ? undefined : ref.upstream;
+}
 
 export type BranchRow =
   | { kind: 'action'; id: string; item: ActionItem; match?: number[] }

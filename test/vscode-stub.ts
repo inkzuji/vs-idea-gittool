@@ -20,6 +20,7 @@ export class RelativePattern {
   constructor(public base: unknown, public pattern: string) {}
 }
 export const Uri = { file: (p: string) => ({ fsPath: p, path: p, scheme: 'file' }), joinPath: (u: { fsPath: string }, ...p: string[]) => ({ fsPath: [u.fsPath, ...p].join('/') }) };
+export const ProgressLocation = { Notification: 15, Window: 10 };
 export const window = { createOutputChannel: () => ({ appendLine() {}, show() {} }) };
 export const l10n = {
   bundle: undefined,

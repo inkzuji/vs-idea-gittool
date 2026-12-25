@@ -1,3 +1,4 @@
+import { deleteBranches, DeleteTarget } from '../ops/branchDeletion';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
@@ -147,6 +148,7 @@ export class LogTab implements vscode.Disposable {
       find: (p: string | { q: string; label?: string }) => (typeof p === 'string' ? this.find(p) : this.find(p.q, p.label)),
       commitAction: (p: { id: string; hashes: string[]; arg?: string }) => this.commitAction(p.id, p.hashes, p.arg),
       changeAction: (p: { id: string; changes: Change[]; left: string; right: string; hashes: string[] }) => this.changeAction(p.id, p.changes, p.left, p.right, p.hashes),
+      deleteBranches: (targets: DeleteTarget[]) => deleteBranches(this.ctx, targets),
       branchAction: (p: { id: string; name: string; type: string; root?: string; roots?: string[] }) => this.branchAction(p.id, p.name, p.type, p.root, p.roots),
       command: (p: { id: string; args?: unknown }) => vscode.commands.executeCommand(p.id, p.args),
       pickPaths: () => this.pickPaths(),
@@ -828,6 +830,9 @@ export class LogTab implements vscode.Disposable {
 
   /** With `roots` (a branch merged by name across repositories) the action runs root by root, like synchronous branch control. */
   private async branchAction(id: string, name: string, type: string, root?: string, roots?: string[]) {
+    if (id === 'delete' && (type === 'local' || type === 'remote')) {
+      return deleteBranches(this.ctx, (roots?.length ? roots : [root ?? this.repo.root]).map(root => ({ root, name, type })));
+    }
     if (id === 'filter') return; // handled in the webview
     if (roots && roots.length > 1 && id === 'newBranchFrom') return vscode.commands.executeCommand('ideagittool.createBranch', { roots, startPoint: name });
     const command = `ideagittool.${type === 'tag' ? 'tag' : 'branch'}.${id}`;

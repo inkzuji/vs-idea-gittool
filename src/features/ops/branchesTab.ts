@@ -4,6 +4,7 @@ import { Ctx } from '../../context';
 import { Repository } from '../../git/repository';
 import { withProgress } from '../../host/ui';
 import { BranchesRepo, BranchesState, BranchRef, RefAddress } from '../../shared/branchesProtocol';
+import { displayUpstream } from '../../shared/branchesTree';
 import { Ref } from '../../shared/types';
 import { topActionModel } from './branchActions';
 import { newBranchCommand, recentBranches, refActionsFor, runRefAction, syncControl } from './branches';
@@ -21,7 +22,7 @@ function toBranchRef(r: Ref): BranchRef {
     favorite: r.favorite,
     ahead: r.ahead,
     behind: r.behind,
-    upstream: r.upstream,
+    upstream: displayUpstream(r),
     remote: r.remote,
   };
 }
@@ -83,17 +84,19 @@ export class BranchesTab implements vscode.Disposable {
     );
     let common: BranchRef[] = [];
     if (sync && repos.length > 1) {
-      const first = out[0];
-      const has = (repo: BranchesRepo, ref: BranchRef) => repo.refs.some(x => x.type === ref.type && x.name === ref.name);
-      common = first.refs
-        .filter(ref => out.every(repo => has(repo, ref)))
-        .map(ref => ({
+      const others = out.slice(1).map(repo => new Map(repo.refs.map(r => [r.fullName, r])));
+      for (const ref of out[0].refs) {
+        const matches = others.map(index => index.get(ref.fullName)).filter((r): r is BranchRef => !!r);
+        if (matches.length !== others.length) continue;
+        common.push({
           ...ref,
+          upstream: displayUpstream(ref, matches),
           current: ref.type === 'local' && out.every(repo => repo.branch === ref.name),
-          favorite: out.every(repo => repo.refs.some(x => x.fullName === ref.fullName && x.favorite)),
+          favorite: !!ref.favorite && matches.every(r => r.favorite),
           ahead: undefined,
           behind: undefined,
-        }));
+        });
+      }
     }
     return {
       mac: MAC,

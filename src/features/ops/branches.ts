@@ -1,3 +1,4 @@
+import { deleteBranches } from './branchDeletion';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
 import { Ctx } from '../../context';
@@ -54,6 +55,10 @@ export function syncControl(ctx: Ctx) {
  */
 export async function runRefAction(ctx: Ctx, repo: Repository, ref: Ref, action: string, roots?: string[]) {
   const arg = { root: repo.root, name: ref.name, type: ref.type as RefKind };
+  if (action === 'ideagittool.branch.delete' && (ref.type === 'local' || ref.type === 'remote')) {
+    const type = ref.type;
+    return deleteBranches(ctx, (roots ?? [repo.root]).map(root => ({ root, name: ref.name, type })));
+  }
   if (action === OPEN_WORKTREE) return vscode.commands.executeCommand('ideagittool.worktrees.open', { root: repo.root, branch: ref.name });
   if (action === NEW_WORKTREE) return vscode.commands.executeCommand('ideagittool.worktrees.create', { root: repo.root, ref: ref.name });
   if (action === 'ideagittool.branch.newBranchFrom' && roots) return newBranchCommand(ctx, { roots, startPoint: ref.name, title: translate('Create Branch from {0}', ref.name) });
@@ -323,70 +328,8 @@ export async function renameBranch(ctx: Ctx, arg: BranchArg) {
 export async function deleteBranch(ctx: Ctx, arg: BranchArg) {
   const repo = await repoFor(ctx, arg);
   const ref = findRef(repo, arg);
-  if (!ref) throw new Error(translate('Branch {0} not found', arg.name));
-  if (ref.type === 'remote') return deleteRemoteBranch(ctx, repo, ref);
-  if (ref.current) throw new Error(translate('Cannot delete the current branch {0}', ref.name));
-  const r = await repo.exec(['branch', '-d', ref.name], { allowFailure: true });
-  if (r.exitCode !== 0) {
-    if (!/not fully merged/.test(r.stderr)) return showError(r.stderr, translate('Could not delete {0}', ref.name));
-    const base = repo.info.branch ?? 'HEAD';
-    const commits = (await repo.execText(['log', '--format=%H%x00%s%x00%an%x00%at', `${base}..${ref.name}`, '-n', '200'], { quiet: true }))
-      .split('\n')
-      .filter(Boolean)
-      .map(l => {
-        const [hash, subject, author, at] = l.split('\0');
-        return { hash, subject, author, date: +at };
-      });
-    const a = await showDialog<{ button: string }>('ops.notFullyMerged', { branch: ref.name, base, commits }, { title: translate('Branch Was Not Fully Merged') });
-    if (a?.button !== 'delete') return;
-    await repo.exec(['branch', '-D', ref.name]);
-  }
-  await repo.refresh();
-  const restore = translate('Restore');
-  const deleteTracked = translate('Delete Tracked Branch');
-  const actions = [restore, ...(ref.upstream && !ref.upstreamGone ? [deleteTracked] : [])];
-  const choice = await vscode.window.showInformationMessage(translate('Deleted branch {0}', ref.name), ...actions);
-  if (choice === restore) {
-    await repo.exec(['branch', ref.name, ref.hash]);
-    if (ref.upstream) await repo.exec(['branch', '-u', ref.upstream, ref.name], { allowFailure: true });
-    await repo.refresh();
-  } else if (choice === deleteTracked) {
-    const remoteRef = repo.refs.find(r => r.type === 'remote' && r.name === ref.upstream);
-    if (remoteRef) await deleteRemoteBranch(ctx, repo, remoteRef, true);
-  }
-}
-
-async function deleteRemoteBranch(ctx: Ctx, repo: Repository, ref: Ref, confirmed = false) {
-  const remote = ref.remote ?? remoteOf(repo, ref.name)!;
-  const branch = ref.name.slice(remote.length + 1);
-  const trackingLocals = repo.refs.filter(r => r.type === 'local' && r.upstream === ref.name && !r.current);
-  let deleteLocal = false;
-  if (!confirmed) {
-    const res = await showDialog<{ button: string; checked: boolean }>(
-      'confirm',
-      {
-        title: translate('Delete Remote Branch'),
-        message: translate('Delete remote branch {0}?', ref.name),
-        icon: 'question',
-        buttons: [
-          { id: 'cancel', label: translate('Cancel') },
-          { id: 'delete', label: translate('Delete'), primary: true },
-        ],
-        checkbox: trackingLocals.length ? translate('Delete tracking local branch {0} as well', trackingLocals.map(l => l.name).join(', ')) : undefined,
-      },
-      { title: translate('Delete Remote Branch') },
-    );
-    if (res?.button !== 'delete') return;
-    deleteLocal = res.checked;
-  }
-  const r = await withProgress(translate('Deleting {0}…', ref.name), (progress, token) => repo.exec(['push', '--progress', remote, '--delete', branch], { allowFailure: true, token }));
-  if (r.exitCode !== 0) {
-    await repo.refresh();
-    return showError(r.stderr, translate('Failed to delete remote branch {0}', ref.name));
-  }
-  if (deleteLocal) for (const l of trackingLocals) await repo.exec(['branch', '-D', l.name], { allowFailure: true });
-  await repo.refresh();
-  void vscode.window.showInformationMessage(translate('Deleted remote branch {0}', ref.name));
+  if (!ref || (ref.type !== 'local' && ref.type !== 'remote')) throw new Error(translate('Branch {0} not found', arg.name));
+  return deleteBranches(ctx, [{ root: repo.root, name: ref.name, type: ref.type, hash: ref.hash }]);
 }
 
 export async function trackRemote(ctx: Ctx, arg: BranchArg) {

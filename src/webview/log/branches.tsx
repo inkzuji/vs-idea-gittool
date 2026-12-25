@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
-import { compareRefNames } from '../../shared/branchesTree';
+import { compareRefNames, displayUpstream } from '../../shared/branchesTree';
 import type { Ref } from '../../shared/types';
 import { ActionButton, Toolbar, Tree, TreeNode } from '../lib/components';
 import { Icon } from '../lib/icons';
@@ -72,6 +72,19 @@ function expand(refs: MergedRef[]): Ref[] {
   return refs.flatMap(r => r.all ?? [r]);
 }
 
+function canDelete(refs: Ref[]) {
+  return refs.length > 0 && (refs.every(r => r.type === 'tag') || refs.every(r => r.type === 'local' || r.type === 'remote')) && refs.some(r => !r.current);
+}
+
+function deleteSelection(refs: Ref[]) {
+  if (!canDelete(refs)) return;
+  if (refs.every(r => r.type === 'tag')) {
+    for (const ref of refs) sendBranchAction('delete', ref);
+    return;
+  }
+  send('deleteBranches', refs.map(({ root, type, name, hash }) => ({ root: root ?? store.root, type, name, hash })));
+}
+
 /** Branches pane of the Git log (BranchesDashboardTreeComponent). */
 export function BranchesPanel({ onHide }: { onHide: () => void }) {
   const s = useStore();
@@ -90,6 +103,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
     const repoName = (root?: string) => s.repos.find(x => x.root === root)?.name ?? root ?? '';
     const leaf = (r: MergedRef, label: string): Node => {
       const kinds = r.current ? (['head'] as const) : r.type === 'remote' ? (['remote'] as const) : r.type === 'tag' ? (['tag'] as const) : (['local'] as const);
+      const upstream = displayUpstream(r, r.all);
       const repoNames = merged ? (r.all ?? [r]).map(x => repoName(x.root)).join(', ') : undefined;
       return {
         key: `ref:${merged ? '*' : (r.root ?? '')}:${r.fullName}`,
@@ -115,12 +129,12 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
                 {r.ahead ? <span data-tip={t('{0} outgoing commits', r.ahead)}>↑{r.ahead}</span> : null}
               </span>
             ) : null}
-            {repoNames ? <span class="secondary" style={{ marginLeft: '6px' }}>({repoNames})</span> : r.upstream && <span class="secondary" style={{ marginLeft: '6px' }}>{r.upstream}</span>}
+            {repoNames ? <span class="secondary" style={{ marginLeft: '6px' }}>({repoNames})</span> : upstream && <span class="secondary" style={{ marginLeft: '6px' }}>{upstream}</span>}
           </>
         ),
         bold: r.current,
         data: { ref: r },
-        tip: [r.upstream ? `${r.name} → ${r.upstream}` : r.name, repoNames].filter(Boolean).join('\n'),
+        tip: [upstream ? `${r.name} → ${upstream}` : r.name, repoNames].filter(Boolean).join('\n'),
       };
     };
     // Show My Branches: only local branches whose exclusive commits are all mine.
@@ -249,7 +263,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
           disabled={!sel.some(r => r.type === 'local')}
           onClick={() => sel.filter(r => r.type === 'local').forEach(r => send('branchAction', { id: 'update', name: r.name, type: r.type, root: r.root }))}
         />
-        <ActionButton icon="general/delete" tip={sel.length > 1 ? t('Delete Branches') : t('Delete Branch')} disabled={!sel.length || sel.some(r => r.current)} onClick={() => sel.forEach(r => send('branchAction', { id: 'delete', name: r.name, type: r.type, root: r.root }))} />
+        <ActionButton icon="general/delete" tip={sel.length > 1 ? t('Delete Branches') : t('Delete Branch')} disabled={!canDelete(sel)} onClick={() => deleteSelection(sel)} />
         <ActionButton icon="vcs/diff" tip={t('Compare with Current')} shortcut="Ctrl+D" disabled={!one || one.current} onClick={() => one && sendBranchAction('compare', one)} />
         <ActionButton
           icon="general/search"
@@ -306,8 +320,8 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
           onOpen={n => filterBy(n)}
           onKeyDown={(e, selected) => {
             const r = selected[0]?.data?.ref;
-            if ((e.key === 'Delete' || (isMac && e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey)) && r) {
-              sendBranchAction('delete', r);
+            if ((e.key === 'Delete' || (isMac && e.key === 'Backspace' && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey)) && selected.length) {
+              deleteSelection(expand(selected.map(n => n.data?.ref).filter((x): x is MergedRef => !!x)));
               return true;
             }
             if (e.key === 'F2' && r?.type === 'local') {
@@ -332,7 +346,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
                   { label: t('Compare Branches'), disabled: !pair, action: () => pair && send('command', { id: 'ideagittool.compareRefs', args: { root: pairRoot, ...pair } }) },
                   { label: t('Show Files Diff'), disabled: !pair, action: () => pair && send('command', { id: 'ideagittool.compareRefs.files', args: { root: pairRoot, ...pair } }) },
                   { label: t('Update Selected'), icon: 'vcs/update', disabled: !refs.some(x => x.type === 'local'), action: () => refs.filter(x => x.type === 'local').forEach(x => send('branchAction', { id: 'update', name: x.name, type: x.type, root: x.root })) },
-                  { label: t('Delete Branches'), icon: 'general/delete', action: () => refs.filter(x => !x.current).forEach(x => send('branchAction', { id: 'delete', name: x.name, type: x.type, root: x.root })) },
+                  { label: t('Delete Branches'), icon: 'general/delete', disabled: !canDelete(refs), action: () => deleteSelection(refs) },
                 ],
                 anchorAt(e),
               );

@@ -2,7 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { refActionModel, shortcut, topActionModel, OPEN_WORKTREE, NEW_WORKTREE } from '../src/features/ops/branchActions';
 import { formatHintFor, formatShortcutFor, speedSearchBackspace } from '../src/shared/shortcutText';
-import { buildBranchRows, compareRefNames, matchText } from '../src/shared/branchesTree';
+import { buildBranchRows, compareRefNames, displayUpstream, matchText } from '../src/shared/branchesTree';
 import type { BranchesState } from '../src/shared/branchesProtocol';
 
 const labels = (items: { label: string; separator?: true }[]) => items.map(i => (i.separator ? 'â€”' : i.label));
@@ -189,4 +189,23 @@ test('speed search takes Backspace before the tab key handler (macOS delete on â
   for (const mod of [{ ctrlKey: true }, { metaKey: true }, { altKey: true }, { shiftKey: true }]) {
     assert.equal(speedSearchBackspace({ key: 'Backspace', ...mod }, 'mai'), false);
   }
+});
+
+test('branch display hides pruned targets without losing the configured upstream', () => {
+  const ref = { upstream: 'origin/other-name', upstreamGone: true };
+  assert.equal(displayUpstream({}), undefined);
+  assert.equal(displayUpstream(ref), undefined);
+  assert.equal(ref.upstream, 'origin/other-name');
+  ref.upstreamGone = false;
+  assert.equal(displayUpstream(ref), 'origin/other-name');
+});
+
+test('common branches and merged log rows require the same live upstream in every repo', () => {
+  const live = { upstream: 'origin/demo' };
+  const gone = { ...live, upstreamGone: true };
+  assert.equal(displayUpstream(live, [live]), live.upstream);
+  assert.equal(displayUpstream(live, [live, gone]), undefined);
+  assert.equal(displayUpstream(gone, [gone, live]), undefined);
+  assert.equal(displayUpstream(live, [{ upstream: 'fork/demo' }]), undefined);
+  assert.equal(displayUpstream(live, [{}]), undefined);
 });
