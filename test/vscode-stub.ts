@@ -21,7 +21,8 @@ export class RelativePattern {
 }
 export const Uri = { file: (p: string) => ({ fsPath: p, path: p, scheme: 'file' }), joinPath: (u: { fsPath: string }, ...p: string[]) => ({ fsPath: [u.fsPath, ...p].join('/') }) };
 export const ProgressLocation = { Notification: 15, Window: 10 };
-export const window = { createOutputChannel: () => ({ appendLine() {}, show() {} }) };
+export const commands = { executeCommand: async (): Promise<unknown> => undefined };
+export const window = { showWarningMessage: async () => undefined, createOutputChannel: () => ({ appendLine() {}, show() {} }) };
 export const l10n = {
   bundle: undefined,
   t: (message: string, ...args: unknown[]) => message.replace(/\{(\d+)\}/g, (m, i) => (i < args.length ? String(args[i]) : m)),

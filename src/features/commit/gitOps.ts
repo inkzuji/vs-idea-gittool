@@ -2,6 +2,7 @@ import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
 import { Repository } from '../../git/repository';
+import { translate } from '../../shared/l10n';
 import { Change } from '../../shared/types';
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -17,6 +18,9 @@ export interface CommitOptions {
   /** Commit renames separately first ("Create extra commit with file movements"). */
   extraMoveCommit?: boolean;
 }
+
+// NUL separates names, but Git still interprets glob characters unless pathspecs are literal.
+const literalPaths = { GIT_LITERAL_PATHSPECS: '1' };
 
 function nulList(paths: string[]) {
   return paths.join('\0') + '\0';
@@ -41,7 +45,7 @@ export function changePaths(changes: Change[]): string[] {
 /** Adds files to git (Add to VCS). */
 export async function addFiles(repo: Repository, paths: string[], force = false) {
   if (!paths.length) return;
-  await repo.exec(['add', ...(force ? ['-f'] : []), '--pathspec-from-file=-', '--pathspec-file-nul'], { input: nulList(paths) });
+  await repo.exec(['add', ...(force ? ['-f'] : []), '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(paths) });
 }
 
 /**
@@ -54,12 +58,14 @@ export async function commitChanges(repo: Repository, changes: Change[], message
   let paths = changePaths(changes);
   const merging = repo.detectOperation() === 'merge' || repo.detectOperation() === 'cherry-pick' || repo.detectOperation() === 'revert';
   await addFiles(repo, toAdd, true);
-  if (opts.extraMoveCommit && !merging && !opts.amend && (await commitMovements(repo, changes))) {
+  const moved = opts.extraMoveCommit && !merging && !opts.amend && (await commitMovements(repo, changes));
+  if (moved) {
     // The old paths are gone from HEAD now; only the new paths remain to commit.
     paths = [...new Set(changes.map(c => c.path))];
   }
-  const msgFile = tmpFile('ideagittool-commit-msg', message);
+  const msgFile = tmpFile('ideagittool-commit-msg');
   try {
+    fs.writeFileSync(msgFile, message);
     const args = ['commit', '-F', msgFile];
     if (opts.amend) args.push('--amend');
     if (opts.author) args.push(`--author=${opts.author}`);
@@ -67,17 +73,20 @@ export async function commitChanges(repo: Repository, changes: Change[], message
     if (opts.gpgSign) args.push('-S');
     if (!opts.runHooks) args.push('--no-verify');
     if (merging) {
-      if (paths.length) await repo.exec(['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: nulList(paths) });
+      if (paths.length) await repo.exec(['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(paths) });
       await repo.exec(args);
     } else if (paths.length) {
       args.push('--only', '--pathspec-from-file=-', '--pathspec-file-nul');
-      await repo.exec(args, { input: nulList(paths) });
+      await repo.exec(args, { env: literalPaths, input: nulList(paths) });
     } else {
       // Amend of the message only.
       args.push('--only');
       if (!opts.amend) args.push('--allow-empty');
       await repo.exec(args);
     }
+  } catch (error) {
+    if (!moved) throw error;
+    throw new Error(translate('File moves were committed, but the remaining changes failed: {0}', error instanceof Error ? error.message : String(error)));
   } finally {
     fs.rmSync(msgFile, { force: true });
   }
@@ -96,13 +105,21 @@ export async function commitMovements(repo: Repository, changes: Change[]): Prom
     await repo.exec(['read-tree', 'HEAD'], { env, quiet: true });
     let info = '';
     for (const c of renames) {
-      const ls = (await repo.exec(['ls-tree', 'HEAD', '--', c.oldPath!], { quiet: true })).stdout.trim();
+      const ls = (await repo.exec(['ls-tree', 'HEAD', '--', c.oldPath!], { env: literalPaths, quiet: true })).stdout.trim();
       const m = /^(\d+) blob ([0-9a-f]+)\t/.exec(ls);
-      if (!m) continue;
+      if (!m) return false;
       info += `0 ${'0'.repeat(40)}\t${c.oldPath}\n${m[1]} ${m[2]}\t${c.path}\n`;
     }
     if (!info) return false;
     await repo.exec(['update-index', '--index-info'], { env, input: info, quiet: true });
+    // Compare the selected work tree paths with the move-only index before advancing HEAD.
+    // With no edits left, use the normal commit so the user's message and options are retained.
+    if (renames.length === changes.length) {
+      const remaining = await repo.exec(['diff', '--quiet', '--', ...changes.map(c => c.path)], {
+        env: { ...env, ...literalPaths }, allowFailure: true, quiet: true,
+      });
+      if (remaining.exitCode !== 1) return false;
+    }
     const tree = (await repo.exec(['write-tree'], { env, quiet: true })).stdout.trim();
     const n = renames.length;
     const commit = (await repo.exec(['commit-tree', tree, '-p', 'HEAD', '-m', `Move ${n === 1 ? '1 file' : `${n} files`}`])).stdout.trim();
@@ -152,10 +169,10 @@ export async function rollbackChanges(repo: Repository, changes: Change[], delet
     } else restore.push(c.path);
   }
   if (unstage.length) {
-    await repo.exec(['rm', '--cached', '-q', '-f', '-r', '--ignore-unmatch', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: nulList(unstage) });
+    await repo.exec(['rm', '--cached', '-q', '-f', '-r', '--ignore-unmatch', '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(unstage) });
   }
   if (restore.length) {
-    await repo.exec(['restore', '--source=HEAD', '--staged', '--worktree', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: nulList(restore) });
+    await repo.exec(['restore', '--source=HEAD', '--staged', '--worktree', '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(restore) });
   }
   for (const p of remove) fs.rmSync(repo.absPath(p), { force: true });
 }
@@ -184,14 +201,14 @@ export interface PatchFile {
  */
 export async function createPatch(repo: Repository, changes: Change[], opts: { reverse?: boolean; binary?: boolean } = {}): Promise<{ patch: string; files: PatchFile[] }> {
   const index = tmpFile('ideagittool-index');
-  const env = { GIT_INDEX_FILE: index };
+  const env = { ...literalPaths, GIT_INDEX_FILE: index };
   const head = (await hasHead(repo)) ? 'HEAD' : EMPTY_TREE;
   const paths = changePaths(changes);
   try {
     if (head === 'HEAD') await repo.exec(['read-tree', 'HEAD'], { env, quiet: true });
     else await repo.exec(['read-tree', '--empty'], { env, quiet: true });
     await repo.exec(['add', '-A', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], { env, input: nulList(paths), quiet: true });
-    const patch = (await repo.exec(['diff', '--cached', ...(opts.binary === false ? [] : ['--binary']), '-M', '--full-index', ...(opts.reverse ? ['-R'] : []), head, '--', ...paths], { env, quiet: true })).stdout;
+    const patch = (await repo.exec(['diff', '--cached', '--src-prefix=a/', '--dst-prefix=b/', ...(opts.binary === false ? [] : ['--binary']), '-M', '--full-index', ...(opts.reverse ? ['-R'] : []), head, '--', ...paths], { env, quiet: true })).stdout;
     const raw = (await repo.exec(['diff', '--cached', '-M', '--full-index', '--raw', '-z', head, '--', ...paths], { env, quiet: true })).stdout;
     const files: PatchFile[] = [];
     const parts = raw.split('\0');
@@ -227,7 +244,9 @@ export function splitPatch(patch: string): Map<string, string> {
   const sections = patch.split(/^(?=diff --git )/m).filter(s => s.startsWith('diff --git '));
   for (const s of sections) {
     const header = s.slice(0, s.indexOf('\n'));
-    out.set(parseDiffHeaderPath(header), s);
+    const key = parseDiffHeaderPath(header);
+    if (out.has(key)) throw new Error(translate('Duplicate patch section for {0}', key));
+    out.set(key, s);
   }
   return out;
 }
@@ -255,7 +274,10 @@ function unquote(s: string) {
  * New files are added to git, like IntelliJ's unshelve.
  */
 export async function applyPatch(repo: Repository, patch: string, files: PatchFile[]): Promise<{ conflicts: boolean }> {
-  if (!patch.trim()) return { conflicts: false };
+  if (!patch.trim()) {
+    if (files.length) throw new Error(translate('The patch is empty'));
+    return { conflicts: false };
+  }
   const f = tmpFile('ideagittool-patch', patch);
   let conflicts = false;
   try {
@@ -266,12 +288,12 @@ export async function applyPatch(repo: Repository, patch: string, files: PatchFi
       conflicts = /conflict/i.test(r3.stderr) || r3.exitCode !== 0;
       // 3-way apply stages clean results: unstage them again, keep new files added.
       const clean = files.filter(x => x.status !== 'A').map(x => x.path);
-      if (clean.length && !conflicts) await repo.exec(['reset', '-q', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: nulList(clean), allowFailure: true });
+      if (clean.length && !conflicts) await repo.exec(['reset', '-q', '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(clean), allowFailure: true });
     }
     const added = files.filter(x => x.status === 'A' || x.status === 'C').map(x => x.path);
     const moved = files.filter(x => x.status === 'R').flatMap(x => [x.path, x.oldPath!]);
     if (added.length) await addFiles(repo, added, true).catch(() => undefined);
-    if (moved.length) await repo.exec(['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: nulList(moved), allowFailure: true });
+    if (moved.length) await repo.exec(['add', '-A', '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(moved), allowFailure: true });
   } finally {
     fs.rmSync(f, { force: true });
   }
@@ -370,8 +392,8 @@ export async function acceptSide(repo: Repository, conflicts: Change[], side: 'o
     (deleted ? del : take).push(c.path);
   }
   if (take.length) {
-    await repo.exec(['checkout', `--${side}`, '--pathspec-from-file=-', '--pathspec-file-nul'], { input: nulList(take) });
+    await repo.exec(['checkout', `--${side}`, '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(take) });
     await addFiles(repo, take, true);
   }
-  if (del.length) await repo.exec(['rm', '-q', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: nulList(del) });
+  if (del.length) await repo.exec(['rm', '-q', '-f', '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(del) });
 }

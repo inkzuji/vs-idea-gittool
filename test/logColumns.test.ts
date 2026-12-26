@@ -1,3 +1,4 @@
+import { hasDragModifier } from '../src/webview/log/columnDrag';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_COLUMN_ORDER, dropColumn, dropTarget, isDefaultColumnOrder, LogColumn, moveColumn, normalizeColumnOrder } from '../src/shared/logColumns';
@@ -65,4 +66,17 @@ test('dropColumn past the last visible column keeps hidden columns in place (rev
   assert.deepEqual(dropColumn(DEFAULT, ['subject'], 'subject', null), DEFAULT);
   // A drop before a visible column is a plain move.
   assert.deepEqual(dropColumn(DEFAULT, ['subject', 'author', 'date'], 'date', 'subject'), ['date', 'subject', 'author', 'hash', 'signature']);
+});
+
+test('drops preserve hidden slots even when the visible order changes', () => {
+  const visible: LogColumn[] = ['subject', 'date'];
+  assert.deepEqual(dropColumn(DEFAULT, visible, 'subject', 'date'), DEFAULT);
+  assert.deepEqual(dropColumn(DEFAULT, visible, 'date', null), DEFAULT);
+  assert.deepEqual(dropColumn(DEFAULT, visible, 'subject', null), ['date', 'author', 'subject', 'hash', 'signature']);
+});
+
+test('each modifier blocks a pending column drag', () => {
+  const plain = { shiftKey: false, ctrlKey: false, metaKey: false, altKey: false };
+  assert.equal(hasDragModifier(plain), false);
+  for (const key of Object.keys(plain)) assert.equal(hasDragModifier({ ...plain, [key]: true }), true);
 });

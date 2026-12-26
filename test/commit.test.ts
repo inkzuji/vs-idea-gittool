@@ -155,3 +155,58 @@ test('resolve simple conflicts merges non-overlapping changes', async () => {
   repo.dispose();
 });
 
+
+test('literal paths isolate rollback, patch generation and commit from matching siblings', async t => {
+  const { dir, sh, repo } = makeRepo();
+  t.after(() => repo.dispose());
+  const selected = '[ab].txt';
+  fs.writeFileSync(path.join(dir, selected), 'base');
+  sh('git add -A && git commit -qm routes');
+  for (const file of [selected, 'a.txt', 'b.txt']) fs.writeFileSync(path.join(dir, file), 'edited');
+  sh('git add a.txt');
+  const changes = [find((await status(repo)).changes, selected)];
+  assert.deepEqual((await createPatch(repo, changes)).files.map(f => f.path), [selected]);
+  await rollbackChanges(repo, changes, false);
+  assert.equal(fs.readFileSync(path.join(dir, selected), 'utf8'), 'base');
+  for (const file of ['a.txt', 'b.txt']) assert.equal(fs.readFileSync(path.join(dir, file), 'utf8'), 'edited');
+  fs.writeFileSync(path.join(dir, selected), 'commit this');
+  await commitChanges(repo, changes, 'selected', opts);
+  assert.equal(sh('git show --name-only --format= HEAD').trim(), selected);
+  assert.equal(sh('git diff --cached --name-only').trim(), 'a.txt');
+});
+
+test('pure moves use one normal commit and leave unrelated staged edits alone', async t => {
+  const { dir, sh, repo } = makeRepo();
+  t.after(() => repo.dispose());
+  sh('git mv a.txt one.txt && git mv b.txt two.txt');
+  fs.writeFileSync(path.join(dir, 'c.txt'), 'not selected');
+  sh('git add c.txt');
+  const moves = (await status(repo)).changes.filter(c => c.status === 'R');
+  assert.equal(moves.length, 2);
+  await commitChanges(repo, moves, 'organize files', { ...opts, extraMoveCommit: true, signOff: true });
+  assert.equal(sh('git log --format=%s -2').trim(), 'organize files\ninit');
+  assert.match(sh('git log -1 --format=%B'), /Signed-off-by:/);
+  assert.equal(sh('git diff --cached --name-only').trim(), 'c.txt');
+});
+
+test('move plus selected untracked file still creates the extra commit', async t => {
+  const { dir, sh, repo } = makeRepo();
+  t.after(() => repo.dispose());
+  sh('git mv a.txt moved.txt');
+  fs.writeFileSync(path.join(dir, 'extra.txt'), 'extra');
+  const st = await status(repo);
+  await commitChanges(repo, [...st.changes, ...st.unversioned], 'add extra', { ...opts, extraMoveCommit: true });
+  assert.equal(sh('git log --format=%s -2').trim(), 'add extra\nMove 1 file');
+  assert.equal(sh('git status --porcelain').trim(), '');
+});
+
+test('second commit failure reports the completed move', async t => {
+  const { dir, sh, repo } = makeRepo();
+  t.after(() => repo.dispose());
+  sh('git mv a.txt moved.txt');
+  fs.writeFileSync(path.join(dir, 'moved.txt'), 'edited');
+  const st = await status(repo);
+  await assert.rejects(commitChanges(repo, st.changes, '', { ...opts, extraMoveCommit: true }), /File moves were committed/);
+  assert.equal(sh('git log -1 --format=%s').trim(), 'Move 1 file');
+  assert.equal(fs.readFileSync(path.join(dir, 'moved.txt'), 'utf8'), 'edited');
+});

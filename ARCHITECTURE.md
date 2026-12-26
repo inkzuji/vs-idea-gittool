@@ -51,8 +51,9 @@ media/icons/            IntelliJ New UI (expui) icons, Apache 2.0. `<dir>/<name>
 - Icons: `<Icon name="vcs/push" />`. Mappings from AllIcons names are in media/icons/PlatformIconMappings.json.
 - Merge: the Conflicts dialog (features/commit/conflicts.ts) keeps one MergeModel per file for the dialog session
   (MergeConflictIterativeDataHolder). The merge window (mergeTool.ts + webview/merge) gets the model state as
-  `progress` and returns the result lines and change states on Save and Close / Apply / Accept; the dialog writes
-  the work tree file and stages only on Accept and Finish / Close. The webview drives CodeMirror with the model's
+  `progress` and returns the result lines and change states on Save and Close / Apply / Accept; the dialog saves results to the work tree and
+  stages resolved files only on Accept and Finish / Close. Discarding a partial result restores the pre-dialog
+  bytes. External edits are preserved and left unmerged. The webview drives CodeMirror with the model's
   line edits; user edits update change ranges with `updateRangeOnModification` (engine.ts `modelExtension`).
 - Visual check: `node scripts/preview.mjs <bundle> test/fixtures/<x>.mjs out.png [--light]` renders a bundle with a mocked host.
 

@@ -78,8 +78,46 @@ interface FileModel {
   model: MergeModel;
   crlf: boolean;
   wasReviewed: boolean;
-  /** The work tree file holds a (partial) merge result written by the dialog. */
-  saved: boolean;
+  file: MergeSessionFile;
+}
+
+/** Git's conflict stages cannot reconstruct manual edits made before this session. */
+export class MergeSessionFile {
+  private readonly original: Buffer;
+  private lastWrite?: Buffer;
+
+  constructor(private readonly file: string) {
+    this.original = this.read();
+  }
+
+  private read() {
+    if (!fs.lstatSync(this.file).isFile() || vscode.workspace.textDocuments?.some(d => d.isDirty && d.uri.fsPath === this.file)) {
+      throw new Error(translate('File changed during merge: {0}', this.file));
+    }
+    return fs.readFileSync(this.file);
+  }
+
+  checkUnchanged() {
+    if (!this.read().equals(this.lastWrite ?? this.original)) throw new Error(translate('File changed during merge: {0}', this.file));
+  }
+
+  save(text: string) {
+    this.checkUnchanged();
+    const bytes = Buffer.from(text);
+    fs.writeFileSync(this.file, bytes);
+    this.lastWrite = bytes;
+  }
+
+  restore() {
+    if (!this.lastWrite) return;
+    this.checkUnchanged();
+    fs.writeFileSync(this.file, this.original);
+    this.lastWrite = undefined;
+  }
+
+  get saved() {
+    return this.lastWrite !== undefined;
+  }
 }
 
 /**
@@ -268,15 +306,14 @@ export class ConflictsController {
     const l = splitText(r.yours.toString('utf8'));
     const t = splitText(r.theirs.toString('utf8'));
     const model = MergeModel.create(b.lines, l.lines, t.lines, this.mergeTool.settings().ignore);
-    const fm: FileModel = { model, crlf: l.crlf || t.crlf || b.crlf, wasReviewed: false, saved: false };
+    const fm: FileModel = { model, crlf: l.crlf || t.crlf || b.crlf, wasReviewed: false, file: new MergeSessionFile(path.join(c.root, c.path)) };
     this.models.set(key, fm);
     return fm;
   }
 
   /** Writes the model result to the work tree file (FileDocumentManager.saveDocument). */
-  private save(c: Change, fm: FileModel) {
-    fs.writeFileSync(path.join(c.root, c.path), joinText(fm.model.lines, fm.crlf));
-    fm.saved = true;
+  private save(fm: FileModel) {
+    fm.file.save(joinText(fm.model.lines, fm.crlf));
   }
 
   // ---------------------------------------------------------------- dialog
@@ -319,8 +356,8 @@ export class ConflictsController {
         revert: (p: { keys: string[] }) => this.revertResolution(p.keys),
         resolveAutomatically: () => this.resolveAutomatically(),
         acceptAndFinish: async () => {
-          closing = true;
           await this.finishResolution();
+          closing = true;
           this.dialog?.post('close');
         },
         close: async () => {
@@ -335,19 +372,22 @@ export class ConflictsController {
             );
             if (a !== discard) return false;
           }
-          closing = true;
           await this.finishResolution();
+          closing = true;
           this.dialog?.post('close');
           return true;
         },
       },
     });
     // Closed with the window's X: like doCancelAction.
-    if (!closing) await this.finishResolution();
-    this.dialog = undefined;
-    this.models.clear();
-    this.files = [];
-    await Promise.all(this.ctx.repos.repositories.map(r => r.refresh()));
+    try {
+      if (!closing) await this.finishResolution();
+    } finally {
+      this.dialog = undefined;
+      this.models.clear();
+      this.files = [];
+      await Promise.all(this.ctx.repos.repositories.map(r => r.refresh()));
+    }
     return { remaining: this.conflicts(root).length };
   }
 
@@ -356,21 +396,31 @@ export class ConflictsController {
    * partially merged results are discarded and the conflict is restored.
    */
   private async finishResolution() {
-    const byRoot = new Map<string, { add: string[]; restore: string[] }>();
+    const byRoot = new Map<string, Change[]>();
     for (const c of this.current()) {
       const m = this.models.get(changeKey(c));
-      if (!m) continue;
-      const entry = byRoot.get(c.root) ?? { add: [], restore: [] };
-      if (m.model.unresolved.length === 0) entry.add.push(c.path);
-      else if (m.saved) entry.restore.push(c.path);
-      byRoot.set(c.root, entry);
+      if (!m?.file.saved) continue;
+      try {
+        m.file.checkUnchanged();
+      } catch (error) {
+        // Leave externally edited files unmerged, so the dialog can still close.
+        void vscode.window.showWarningMessage(error instanceof Error ? error.message : String(error));
+        continue;
+      }
+      if (m.model.unresolved.length) {
+        m.file.restore();
+        continue;
+      }
+      const files = byRoot.get(c.root) ?? [];
+      files.push(c);
+      byRoot.set(c.root, files);
     }
-    for (const [root, { add, restore }] of byRoot) {
+    for (const [root, files] of byRoot) {
       const repo = this.ctx.repos.get(root);
       if (!repo) continue;
       await repo.batch(async () => {
-        if (add.length) await addFiles(repo, add, true);
-        if (restore.length) await repo.exec(['checkout', '-m', '--', ...restore], { allowFailure: true });
+        for (const c of files) this.models.get(changeKey(c))!.file.checkUnchanged();
+        await addFiles(repo, files.map(c => c.path), true);
       });
     }
   }
@@ -424,13 +474,14 @@ export class ConflictsController {
       },
     );
     const modified = finish.lines.length > 0 && (finish.contentModified || finish.lines.join('\n') !== fm.model.lines.join('\n'));
+    if (finish.result !== 'CANCEL' || modified) fm.file.checkUnchanged();
     if (finish.lines.length) {
       fm.model.lines = finish.lines;
       fm.model.states = finish.states;
       fm.model.contentModified = finish.contentModified;
     }
     // The merge callback: save unless cancelled without changes; the file was reviewed.
-    if (finish.result !== 'CANCEL' || modified) this.save(c, fm);
+    if (finish.result !== 'CANCEL' || modified) this.save(fm);
     fm.wasReviewed = true;
     return finish.result;
   }
@@ -477,17 +528,17 @@ export class ConflictsController {
   /** Accept 'Yours' / Accept 'Theirs' (acceptForResolution). */
   async accept(keys: string[], yours: boolean) {
     const list = this.current().filter(c => keys.includes(changeKey(c)));
-    const iterative: { c: Change; fm: FileModel }[] = [];
+    const iterative: FileModel[] = [];
     const other: Change[] = [];
     this.setBusy(true);
     try {
       for (const c of list) {
         const fm = await this.prepareModel(c);
-        if (fm) iterative.push({ c, fm });
+        if (fm) iterative.push(fm);
         else other.push(c);
       }
       if (other.length) await this.acceptInGit(other, yours);
-      if (iterative.length && iterative.some(x => x.fm.model.resolvedCount() > 0)) {
+      if (iterative.length && iterative.some(fm => fm.model.resolvedCount() > 0)) {
         const d = this.description();
         const label = yours ? d.yours : d.theirs;
         const discardAndAccept = translate('Discard and Accept');
@@ -504,11 +555,12 @@ export class ConflictsController {
         );
         if (a !== discardAndAccept) return;
       }
-      for (const { c, fm } of iterative) {
+      for (const fm of iterative) {
+        fm.file.checkUnchanged();
         fm.model.acceptRevisionForSide(yours ? 'left' : 'right');
         fm.model.takeEdits();
         fm.wasReviewed = true;
-        this.save(c, fm);
+        this.save(fm);
       }
       this.status = '';
     } finally {
@@ -535,11 +587,8 @@ export class ConflictsController {
     for (const c of this.current().filter(x => keys.includes(changeKey(x)))) {
       const fm = this.models.get(changeKey(c));
       if (!fm) continue;
+      fm.file.restore();
       this.models.delete(changeKey(c));
-      if (fm.saved) {
-        const repo = this.ctx.repos.get(c.root)!;
-        await repo.batch(() => repo.exec(['checkout', '-m', '--', c.path], { allowFailure: true }));
-      }
     }
     this.status = '';
     this.pushRows();
@@ -557,10 +606,11 @@ export class ConflictsController {
       for (const c of files) {
         const fm = await this.prepareModel(c);
         if (!fm) continue;
+        fm.file.checkUnchanged();
         if (fm.model.resolveAllChangesAutomatically()) {
           fm.model.takeEdits();
           fm.wasReviewed = false;
-          this.save(c, fm);
+          this.save(fm);
         }
       }
       let resolved = 0;
@@ -643,7 +693,7 @@ export class ConflictsController {
     await repo.batch(() => addFiles(repo, [p.path], true));
     void notifySuccess(translate('Conflict resolved'), p.path, {
       label: translate('Undo'),
-      run: () => repo.batch(() => repo.exec(['checkout', '-m', '--', p.path])),
+      run: () => repo.batch(() => repo.exec(['--literal-pathspecs', 'checkout', '-m', '--', p.path])),
     });
   }
 }

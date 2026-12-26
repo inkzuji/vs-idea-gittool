@@ -40,7 +40,7 @@ export async function createPatchFromCommits(ctx: Ctx, root: string, hashes: str
     rootLabel: hashes.length === 1 ? translate('Commit {0}', newest.slice(0, 8)) : translate('{0} commits', hashes.length),
     produce: async (keys, opts) => {
       const paths = files.filter(f => keys.includes(f.key)).flatMap(f => (f.oldPath ? [f.oldPath, f.path] : [f.path]));
-      const patch = await repo.execText(['diff', '--binary', '-M', ...(opts.reverse ? ['-R'] : []), base, newest, '--', ...paths], { quiet: true });
+      const patch = await repo.execText(['--literal-pathspecs', 'diff', '--binary', '-M', ...(opts.reverse ? ['-R'] : []), base, newest, '--', ...paths], { quiet: true });
       return rebasePatchPaths(patch, root, opts.basePath);
     },
   });

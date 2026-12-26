@@ -7,6 +7,20 @@ import { ShelfFileInfo, ShelfInfo } from '../../shared/commitProtocol';
 import { Change } from '../../shared/types';
 import { applyPatch, createPatch, deleteFiles, PatchFile, rollbackChanges, splitPatch } from './gitOps';
 
+function requireSection(sections: Map<string, string>, file: string): string {
+  const section = sections.get(file);
+  if (!section) throw new Error(translate('Missing patch section for {0}', file));
+  return section;
+}
+
+// Validate the entire shelf before reverting work or rewriting even a single section.
+function checkedSections(patch: string, files: PatchFile[]) {
+  const sections = splitPatch(patch);
+  for (const file of files) requireSection(sections, file.path);
+  if (!files.length || sections.size !== files.length) throw new Error(translate('Patch does not match the shelved file list'));
+  return sections;
+}
+
 interface StoredShelf {
   id: string;
   root: string;
@@ -74,6 +88,7 @@ export class Shelf {
   async shelve(repo: Repository, changes: Change[], name: string, rollback = true): Promise<StoredShelf> {
     const { patch, files } = await createPatch(repo, changes);
     if (!files.length) throw new Error(translate('The selected changes affect only directories and no files, so they cannot be shelved'));
+    checkedSections(patch, files);
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
     fs.writeFileSync(this.patchFile(id), patch);
     const item: StoredShelf = { id, root: repo.root, name: name.trim() || translate('Shelved changes'), date: Math.floor(Date.now() / 1000), files };
@@ -95,9 +110,10 @@ export class Shelf {
   async unshelve(repo: Repository, id: string, paths: string[] | undefined, removeApplied: boolean): Promise<{ conflicts: boolean }> {
     const item = this.get(id);
     if (!item) throw new Error(translate('Shelved changeList {0} not found', id));
-    const sections = splitPatch(this.readPatch(id));
+    const sections = checkedSections(this.readPatch(id), item.files);
     const files = item.files.filter(f => !paths || paths.includes(f.path));
-    const patch = files.map(f => sections.get(f.path) ?? '').join('');
+    if (!files.length) throw new Error(translate('The patch is empty'));
+    const patch = files.map(f => requireSection(sections, f.path)).join('');
     const result = await repo.batch(() => applyPatch(repo, patch, files));
     if (removeApplied) {
       const remaining = item.files.filter(f => !files.includes(f));
@@ -109,7 +125,7 @@ export class Shelf {
         fs.writeFileSync(this.patchFile(appliedId), patch);
         this.items.push({ ...item, id: appliedId, files, deleted: true });
         item.files = remaining;
-        fs.writeFileSync(this.patchFile(item.id), remaining.map(f => sections.get(f.path) ?? '').join(''));
+        fs.writeFileSync(this.patchFile(item.id), remaining.map(f => requireSection(sections, f.path)).join(''));
       }
     }
     this.save();
@@ -141,13 +157,13 @@ export class Shelf {
   deleteFiles(id: string, paths: string[]) {
     const s = this.get(id);
     if (!s) return;
-    const sections = splitPatch(this.readPatch(id));
+    const sections = checkedSections(this.readPatch(id), s.files);
     s.files = s.files.filter(f => !paths.includes(f.path));
     if (!s.files.length) {
       this.delete([id]);
       return;
     }
-    fs.writeFileSync(this.patchFile(id), s.files.map(f => sections.get(f.path) ?? '').join(''));
+    fs.writeFileSync(this.patchFile(id), s.files.map(f => requireSection(sections, f.path)).join(''));
     this.save();
   }
 
@@ -169,7 +185,7 @@ export class Shelf {
     const all = this.readPatch(id);
     if (!paths) return all;
     const sections = splitPatch(all);
-    return paths.map(p => sections.get(p) ?? '').join('');
+    return paths.map(p => requireSection(sections, p)).join('');
   }
 
   /** Imports a patch file into the shelf. */

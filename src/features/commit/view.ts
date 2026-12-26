@@ -843,7 +843,7 @@ export class CommitView implements vscode.WebviewViewProvider {
     const a = await ask(question, translate('The files are kept on disk and become unversioned.'), translate('Remove'));
     if (!a) return;
     for (const [repo, list] of this.byRepo(changes)) {
-      await repo.batch(() => repo.exec(['rm', '--cached', '-r', '-q', '--ignore-unmatch', '--', ...list.map(c => c.path)]));
+      await repo.batch(() => repo.exec(['--literal-pathspecs', 'rm', '--cached', '-r', '-q', '--ignore-unmatch', '--', ...list.map(c => c.path)]));
     }
   }
 
@@ -859,7 +859,7 @@ export class CommitView implements vscode.WebviewViewProvider {
       const undo = await revertableResolvedFiles(repo);
       const paths = selected.length ? selected.filter(c => c.root === repo.root && undo.includes(c.path)).map(c => c.path) : undo;
       if (!paths.length) continue;
-      await repo.batch(() => repo.exec(['checkout', '-m', '--', ...paths]));
+      await repo.batch(() => repo.exec(['--literal-pathspecs', 'checkout', '-m', '--', ...paths]));
       done += paths.length;
     }
     if (!done) void vscode.window.showInformationMessage(translate('There are no resolved files to revert'));

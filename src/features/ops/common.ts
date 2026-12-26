@@ -277,8 +277,9 @@ export class ShelveSaver implements ChangesSaver {
       const r = await vscode.commands.executeCommand<{ ok: boolean; conflicts?: string[] | number } | undefined>('ideagittool.unshelveSilently', { id: this.id, root: repo.root });
       await repo.refresh();
       if (r?.ok) return { kind: 'success', output: '' };
-      const files = Array.isArray(r?.conflicts) ? r!.conflicts : repo.status.conflicts.map(c => c.path);
-      if (files.length || r?.conflicts) return { kind: 'conflicts', output: '', files };
+      const conflicts = r?.conflicts;
+      const files = Array.isArray(conflicts) ? conflicts : repo.status.conflicts.map(c => c.path);
+      if (files.length || (typeof conflicts === 'number' && conflicts > 0)) return { kind: 'conflicts', output: '', files };
       return { kind: 'error', output: '', error: new GitError(translate('Could not unshelve local changes'), ['unshelve'], 1, '', '') };
     } catch (e) {
       return { kind: 'error', output: '', error: new GitError(e instanceof Error ? e.message : String(e), ['unshelve'], 1, '', '') };
@@ -329,7 +330,7 @@ export async function reportRestore(repo: Repository, saver: ChangesSaver, opera
     );
     if (a === resolve) void vscode.commands.executeCommand('ideagittool.resolveConflicts', { root: repo.root });
     else if (a) await view();
-  } else if (kept) {
+  } else if (kept || restore?.kind === 'error') {
     const a = await vscode.window.showWarningMessage(
       shelf
         ? translate('Local changes were not restored: Before {0} your uncommitted changes were saved to shelf.', operationName(operation))

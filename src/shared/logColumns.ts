@@ -14,7 +14,7 @@ export function normalizeColumnOrder(order: unknown): LogColumn[] {
   return out;
 }
 
-/** Moves `col` before `before`, or to the end when `before` is null. Hidden columns keep their place. */
+/** Moves `col` before `before`, or to the end when `before` is null. */
 export function moveColumn(order: readonly LogColumn[], col: LogColumn, before: LogColumn | null): LogColumn[] {
   if (col === before) return [...order];
   const rest = order.filter(c => c !== col);
@@ -29,13 +29,9 @@ export function moveColumn(order: readonly LogColumn[], col: LogColumn, before: 
  * their place and a drop that changes nothing visible changes nothing.
  */
 export function dropColumn(order: readonly LogColumn[], visible: readonly LogColumn[], col: LogColumn, before: LogColumn | null): LogColumn[] {
-  if (before === null) {
-    const last = [...visible].reverse().find(c => c !== col);
-    if (!last) return [...order];
-    const rest = order.filter(c => c !== col);
-    before = rest[rest.indexOf(last) + 1] ?? null;
-  }
-  return moveColumn(order, col, before);
+  const next = moveColumn(visible, col, before);
+  let index = 0;
+  return order.map(c => visible.includes(c) ? next[index++] : c);
 }
 
 export interface ColumnRect {

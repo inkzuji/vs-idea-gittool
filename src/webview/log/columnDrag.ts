@@ -5,6 +5,10 @@ import { ColumnRect, dropColumn, dropTarget, LogColumn } from '../../shared/logC
 /** Pointer travel before a sideways drag on a row becomes a column drag, px. */
 const THRESHOLD = 6;
 
+export function hasDragModifier(e: Pick<MouseEvent, 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey'>) {
+  return e.ctrlKey || e.metaKey || e.shiftKey || e.altKey;
+}
+
 export interface ColumnDragView {
   /** Shade over the dragged column and the drop indicator, relative to the `.table-wrap` element. */
   left: number;
@@ -24,7 +28,7 @@ export function useColumnDrag(wrapRef: RefObject<HTMLElement>, order: LogColumn[
   useEffect(() => () => cleanup.current?.(), []);
 
   const onRowMouseDown = (e: MouseEvent) => {
-    if (e.button !== 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    if (e.button !== 0 || hasDragModifier(e)) return;
     const cell = (e.target as HTMLElement).closest<HTMLElement>('[data-col]');
     const row = cell?.closest<HTMLElement>('.log-row');
     const wrap = wrapRef.current;
@@ -42,6 +46,7 @@ export function useColumnDrag(wrapRef: RefObject<HTMLElement>, order: LogColumn[
       const dx = ev.clientX - startX;
       const dy = ev.clientY - startY;
       if (!rects) {
+        if (hasDragModifier(ev)) return end();
         if (Math.abs(dy) > THRESHOLD && Math.abs(dy) >= Math.abs(dx)) return end();
         if (Math.abs(dx) <= THRESHOLD || Math.abs(dx) <= Math.abs(dy)) return;
         // The pressed row may have been scrolled away and unmounted: measure any row still shown.

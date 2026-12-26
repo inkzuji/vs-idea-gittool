@@ -67,3 +67,34 @@ test('changelists keep files when the active list changes', () => {
   assert.equal(after.length, 1);
   assert.equal(after[0].files.length, 2);
 });
+
+test('shelf uses stable patch prefixes even with diff.noprefix', async t => {
+  const { dir, repo } = makeRepo();
+  t.after(() => repo.dispose());
+  execSync('git config diff.noprefix true', { cwd: dir });
+  const shelf = new Shelf({ fsPath: fs.mkdtempSync(path.join(os.tmpdir(), 'igt-storage-')) } as never);
+  fs.writeFileSync(path.join(dir, 'a.txt'), 'edited');
+  await repo.refresh();
+  const item = await shelf.shelve(repo, repo.status.changes, 'routes');
+  assert.match(shelf.readPatch(item.id), /^diff --git a\/a.txt b\/a.txt/m);
+  await shelf.unshelve(repo, item.id, undefined, true);
+  assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'edited');
+});
+
+test('missing shelf sections block full and partial restore before any writes', async t => {
+  const { dir, repo } = makeRepo();
+  t.after(() => repo.dispose());
+  const storage = fs.mkdtempSync(path.join(os.tmpdir(), 'igt-storage-'));
+  const shelf = new Shelf({ fsPath: storage } as never);
+  for (const file of ['a.txt', 'b.txt']) fs.writeFileSync(path.join(dir, file), 'edited');
+  await repo.refresh();
+  const item = await shelf.shelve(repo, repo.status.changes, 'both');
+  const before = shelf.list();
+  const onlyA = shelf.patchFor(item.id, ['a.txt']);
+  fs.writeFileSync(path.join(storage, 'shelf', `${item.id}.patch`), onlyA);
+  for (const paths of [undefined, ['a.txt'], ['b.txt']]) await assert.rejects(shelf.unshelve(repo, item.id, paths, true), /b\.txt/);
+  assert.throws(() => shelf.deleteFiles(item.id, ['a.txt']), /b\.txt/);
+  assert.equal(shelf.readPatch(item.id), onlyA);
+  assert.deepEqual(shelf.list(), before);
+  assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'a\n');
+});
