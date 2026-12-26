@@ -1,6 +1,7 @@
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
+import { repositoryLabel } from '../shared/repositoryLabel';
 import { translate } from '../shared/l10n';
 import { git } from './exec';
 import { fileCandidates, isInside, resolveDirectoryPath } from './paths';
@@ -133,7 +134,7 @@ export class RepositoryManager implements vscode.Disposable {
       if (r) return r;
     }
     const picked = await vscode.window.showQuickPick(
-      repos.map(r => ({ label: r.name, description: r.info.branch ?? r.info.headHash?.slice(0, 8), detail: r.root, repo: r })),
+      repos.map(r => ({ label: repositoryLabel(r, repos), description: r.info.branch ?? r.info.headHash?.slice(0, 8), repo: r })),
       { placeHolder },
     );
     return picked?.repo;

@@ -271,7 +271,7 @@ export function LogTable() {
                   <div
                     class={`cell root ${settings.showRootNames ? 'named' : ''} ${s.rows.get(i - 1)?.r === r.r ? 'joined-top' : ''} ${s.rows.get(i + 1)?.r === r.r ? 'joined-bottom' : ''}`}
                     style={{ background: rootColor(repo.color, dark) }}
-                    data-tip={`${repo.name}\n${repo.root}`}
+                    data-tip={repo.name}
                   >
                     {settings.showRootNames ? repo.name : ''}
                   </div>

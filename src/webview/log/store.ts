@@ -1,3 +1,4 @@
+import { repositoryName } from '../../shared/repositoryLabel';
 import { useEffect, useState } from 'preact/hooks';
 import type { DetailsResult, LogFiltersDto, LogInit, LogOptionsDto, LogRepo, LogUiSettings, RefreshEvent, RowData, RowsResult, SignatureInfo } from '../../shared/logProtocol';
 import type { Change, Ref } from '../../shared/types';
@@ -222,6 +223,10 @@ class LogStore {
   async loadMyBranches() {
     this.myBranches = new Set(await call<string[]>('myBranches'));
     this.emit();
+  }
+
+  repositoryLabel(root: string) {
+    return this.repos.find(r => r.root === root)?.name ?? repositoryName(root);
   }
 
   /** Repository of a row (multi-root log). */

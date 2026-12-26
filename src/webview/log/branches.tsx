@@ -100,11 +100,10 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
     const byRepo = s.init.multi && settings.branchesGroupByRepository;
     const merged = s.init.multi && !settings.branchesGroupByRepository;
     const byDirectory = settings.branchesGroupByDirectory && !byRepo;
-    const repoName = (root?: string) => s.repos.find(x => x.root === root)?.name ?? root ?? '';
     const leaf = (r: MergedRef, label: string): Node => {
       const kinds = r.current ? (['head'] as const) : r.type === 'remote' ? (['remote'] as const) : r.type === 'tag' ? (['tag'] as const) : (['local'] as const);
       const upstream = displayUpstream(r, r.all);
-      const repoNames = merged ? (r.all ?? [r]).map(x => repoName(x.root)).join(', ') : undefined;
+      const repoNames = merged ? (r.all ?? [r]).map(x => s.repositoryLabel(x.root ?? s.root)).join(', ') : undefined;
       return {
         key: `ref:${merged ? '*' : (r.root ?? '')}:${r.fullName}`,
         label,
@@ -153,7 +152,6 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
               label: repo.name,
               text: repo.name,
               icon: 'nodes/folder',
-              tip: repo.root,
               data: { group: `${prefix}@${repo.root}` },
               children: build(
                 refs.filter(r => r.root === repo.root),

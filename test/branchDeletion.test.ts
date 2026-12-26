@@ -1,3 +1,4 @@
+import { repositoryLabel, repositoryName } from '../src/shared/repositoryLabel';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -41,6 +42,23 @@ async function fixture() {
   });
   return { run: (...items: DeleteTarget[]) => deleteBranches(ctx, items), local, remote, git, commit, server, exists, prompts, reports, options, repo };
 }
+
+test('single local deletion shows the full branch name without the repository path', async () => {
+  const { git, run, options, local, prompts, exists } = await fixture();
+  const name = 'fix/nested-topic';
+  git('branch', name);
+  options.accept = '';
+  await run(local(name));
+  assert.deepEqual(prompts, ['Local · fix/nested-topic']);
+  assert.ok(exists(name));
+});
+
+test('repository labels hide parent directories and distinguish equal names', () => {
+  assert.equal(repositoryName('/projects/nested/repo/'), 'repo');
+  assert.equal(repositoryName(String.raw`C:\projects\repo`), 'repo');
+  const repos = [{ name: 'repo' }, { name: 'other' }, { name: 'repo' }];
+  assert.deepEqual(repos.map(r => repositoryLabel(r, repos)), ['repo (1)', 'other', 'repo (2)']);
+});
 
 test('cancel does not mutate refs; duplicate selections prompt and delete once, skipping current and missing', async () => {
   const { git, run, options, local, exists, prompts, reports } = await fixture();

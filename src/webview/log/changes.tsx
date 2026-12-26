@@ -63,15 +63,14 @@ function ChangesTree() {
     const byRepo = s.init.multi && s.settings.changesGroupByRepository && roots.length > 0;
     const children: CNode[] = byRepo
       ? roots.map(root => {
-          const repo = s.repos.find(r => r.root === root);
+          const name = s.repositoryLabel(root);
           const list = changes.filter(c => c.root === root);
           return {
             key: `repo:${root}`,
-            label: repo?.name ?? root,
-            text: repo?.name ?? root,
+            label: name,
+            text: name,
             icon: 'nodes/folder',
             hint: list.length === 1 ? t('{0} file', 1) : t('{0} files', list.length),
-            tip: root,
             children: buildDirectoryTree(list, c => fileNode(c, !grouped), `${root}:`, { flat: !grouped }) as CNode[],
           };
         })

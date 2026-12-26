@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'preact/hooks';
+import { repositoryLabel } from '../../../../shared/repositoryLabel';
 import { Button, Checkbox } from '../../../lib/components';
 import { t } from '../../../lib/l10n';
 import { call, on } from '../../../lib/rpc';
@@ -20,7 +21,7 @@ function RootRows({ repos, root, setRoot }: { repos: RepoChoice[]; root: string;
         <select class="combo" value={root} onChange={e => setRoot((e.currentTarget as HTMLSelectElement).value)} disabled={repos.length < 2}>
           {repos.map(r => (
             <option value={r.root} key={r.root}>
-              {r.root}
+              {repositoryLabel(r, repos)}
             </option>
           ))}
         </select>

@@ -1,5 +1,4 @@
 import * as fs from 'node:fs';
-import * as os from 'node:os';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
@@ -304,7 +303,7 @@ export async function checkWorktreeConflict(repo: Repository, branch: string): P
   const openExisting = translate('Open Existing Worktree');
   const a = await vscode.window.showInformationMessage(
     translate('Worktree Conflict'),
-    { modal: true, detail: translate("Branch '{0}' is already checked out in a worktree at:\n{1}", branch, wt.path.replace(os.homedir(), '~')) },
+    { modal: true, detail: translate("Branch '{0}' is already checked out in another worktree", branch) },
     checkoutAnyway,
     openExisting,
   );

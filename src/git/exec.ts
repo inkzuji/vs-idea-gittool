@@ -1,3 +1,4 @@
+import { repositoryName } from '../shared/repositoryLabel';
 import { spawn } from 'node:child_process';
 import * as vscode from 'vscode';
 import { translate } from '../shared/l10n';
@@ -53,7 +54,7 @@ export function getGitPath() {
 export function git(args: string[], opts: ExecOptions): Promise<ExecResult> {
   return new Promise((resolve, reject) => {
     const started = Date.now();
-    if (!opts.quiet) log(`[${opts.cwd}] git ${args.map(quoteArg).join(' ')}`);
+    if (!opts.quiet) log(`[${repositoryName(opts.cwd)}] git ${args.map(quoteArg).join(' ')}`);
     const child = spawn(gitPath, ['-c', 'core.quotepath=false', '-c', 'color.ui=false', '-c', 'log.showSignature=false', ...args], {
       cwd: opts.cwd,
       env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C', LANG: 'C', ...opts.env },

@@ -1,3 +1,4 @@
+import { repositoryLabel } from '../../shared/repositoryLabel';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
 import { Ctx } from '../../context';
@@ -75,7 +76,7 @@ export class BranchesTab implements vscode.Disposable {
     const out: BranchesRepo[] = await Promise.all(
       repos.map(async r => ({
         root: r.root,
-        name: r.name,
+        name: repositoryLabel(r, repos),
         branch: r.info.branch,
         operation: r.detectOperation(),
         recent: await recentBranches(r),

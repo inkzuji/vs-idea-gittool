@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'preact/hooks';
+import { repositoryLabel } from '../../../../shared/repositoryLabel';
 import { Button, Checkbox } from '../../../lib/components';
 import { Icon } from '../../../lib/icons';
 import { t } from '../../../lib/l10n';
@@ -40,7 +41,7 @@ registerDialog<Props>('ops.newWorktree', ({ props, submit, cancel }) => {
     () => [
       ...repo.refs
         .filter(r => r.type === 'local')
-        .map(r => ({ value: r.name, icon: 'general/vcs', group: t('Local'), hint: r.worktree ? r.worktree : undefined })),
+        .map(r => ({ value: r.name, icon: 'general/vcs', group: t('Local'), hint: r.worktree ? t('Checked out') : undefined })),
       ...repo.refs.filter(r => r.type === 'remote').map(r => ({ value: r.name, icon: 'general/vcs', group: t('Remote') })),
       ...repo.tags.map(tag => ({ value: tag, icon: 'nodes/tag', group: t('Tags') })),
     ],
@@ -95,7 +96,7 @@ registerDialog<Props>('ops.newWorktree', ({ props, submit, cancel }) => {
             }}
           >
             {props.repos.map(r => (
-              <option value={r.root}>{r.root}</option>
+              <option value={r.root}>{repositoryLabel(r, props.repos)}</option>
             ))}
           </select>
         </Row>

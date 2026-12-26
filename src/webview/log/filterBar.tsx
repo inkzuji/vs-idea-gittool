@@ -211,7 +211,6 @@ function pathsMenu(): MenuEntry[] {
       entries.push({
         label: r.name,
         checked: on,
-        hint: r.root,
         action: () => {
           const next = on ? shown.filter(x => x !== r.root) : [...shown, r.root];
           if (!next.length) return;
@@ -224,7 +223,7 @@ function pathsMenu(): MenuEntry[] {
 }
 
 function pathsText(f: LogFiltersDto): string | undefined {
-  const names = (f.roots ?? []).map(root => store.repos.find(r => r.root === root)?.name ?? root);
+  const names = (f.roots ?? []).map(root => store.repositoryLabel(root));
   const paths = f.paths.map(p => (p.startsWith('/') || /^[a-zA-Z]:/.test(p) ? p.slice(p.replace(/\\/g, '/').lastIndexOf('/') + 1) : p));
   const all = [...names, ...paths];
   return all.length ? all.join(', ') : undefined;

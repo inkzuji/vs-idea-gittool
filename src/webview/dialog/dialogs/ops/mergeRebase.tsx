@@ -1,5 +1,6 @@
 import { useState } from 'preact/hooks';
 import { Button } from '../../../lib/components';
+import { repositoryLabel } from '../../../../shared/repositoryLabel';
 import { t } from '../../../lib/l10n';
 import { DialogFrame, Row } from '../../frame';
 import { registerDialog } from '../../registry';
@@ -18,7 +19,7 @@ function RepoRow({ repos, root, setRoot }: { repos: RepoChoice[]; root: string; 
       <select class="combo" value={root} onChange={e => setRoot((e.currentTarget as HTMLSelectElement).value)}>
         {repos.map(r => (
           <option value={r.root} key={r.root}>
-            {r.name}
+            {repositoryLabel(r, repos)}
           </option>
         ))}
       </select>

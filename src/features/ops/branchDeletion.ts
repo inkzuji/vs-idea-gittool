@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import type { Ctx } from '../../context';
 import type { Repository } from '../../git/repository';
 import { getOutputChannel } from '../../host/output';
+import { repositoryLabel, repositoryName } from '../../shared/repositoryLabel';
 import { translate } from '../../shared/l10n';
 import { parsePushPorcelain } from './engine';
 
@@ -30,7 +31,7 @@ function group<T, K>(items: T[], key: (item: T) => K) {
   return groups;
 }
 
-function label(b: DeleteTarget, repository = b.root) {
+function label(b: DeleteTarget, repository = repositoryName(b.root)) {
   return [repository, b.type === 'local' ? translate('Local') : '', b.name].filter(Boolean).join(' · ');
 }
 
@@ -71,9 +72,9 @@ async function prepare(ctx: Ctx, targets: DeleteTarget[], errors: string[]) {
         const local = t.type === 'local';
         const row = refs.get(refName(t));
         if (!row) throw new Error(translate('Branch {0} not found', t.name));
-        const [hash, path, upstream, remote, merge, symref, head] = row;
+        const [hash, occupied, upstream, remote, merge, symref, head] = row;
         if (symref || (t.hash && hash !== t.hash)) throw new Error(translate('Branch changed. Refresh and retry.'));
-        if (head === '*' || path) throw new Error(translate('Checked out at {0}', path || root));
+        if (head === '*' || occupied) throw new Error(translate('Branch is already checked out'));
         if (local) {
           // An upstream being deleted in the same batch cannot preserve these commits.
           const base = selected.has(upstream) ? 'HEAD' : refs.get(upstream)?.[0] ?? 'HEAD';
@@ -96,8 +97,7 @@ async function confirmDeletion(items: Branch[], errors: string[]) {
   const unsafe = items.filter(b => b.unmerged);
   const safe = items.filter(b => !b.unmerged);
   const repos = [...new Set(items.map(b => b.repo))];
-  const names = new Map(repos.map((repo, i) => [repo, repos.some(r => r !== repo && r.name === repo.name) ? `${repo.name} (${i + 1})` : repo.name]));
-  const list = items.map(b => label(b, repos.length > 1 ? names.get(b.repo)! : '') + (b.unmerged ? ` — ${translate('{0} unmerged commits', b.unmerged)}` : ''));
+  const list = items.map(b => label(b, repos.length > 1 ? repositoryLabel(b.repo, repos) : '') + (b.unmerged ? ` — ${translate('{0} unmerged commits', b.unmerged)}` : ''));
   const remote = items.filter(b => b.type === 'remote').length;
   const summary = translate('Delete branches? Local: {0}, remote: {1}', items.length - remote, remote);
   const lines = [...list];

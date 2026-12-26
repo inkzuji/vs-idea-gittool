@@ -1,3 +1,4 @@
+import { repositoryLabel } from '../../shared/repositoryLabel';
 import { deleteBranches, DeleteTarget } from '../ops/branchDeletion';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -168,9 +169,10 @@ export class LogTab implements vscode.Disposable {
   }
 
   private repoInfos(): LogRepo[] {
-    return this.model.repositories.map((r, i) => ({
+    const repos = this.model.repositories;
+    return repos.map((r, i) => ({
       root: r.root,
-      name: r.name,
+      name: repositoryLabel(r, repos),
       head: { branch: r.info.branch, hash: r.info.headHash, detached: r.info.detached, operation: r.info.operation },
       color: i,
     }));

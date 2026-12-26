@@ -1,3 +1,4 @@
+import { repositoryName } from '../../shared/repositoryLabel';
 import { buildDirectoryTree, CheckState, TreeNode, walkTree } from '../lib/components';
 import { FileIcon } from '../lib/icons';
 import { t } from '../lib/l10n';
@@ -65,7 +66,7 @@ export function groupFiles(
   keyPrefix: string,
   opts: { groupByDirectory: boolean; groupByRepository: boolean; repos: { root: string; name: string; branch?: string }[]; checkable: boolean; fileKey?: (c: Change) => string },
 ): TreeNode<NodeData>[] {
-  const repoName = (root: string) => opts.repos.find(r => r.root === root)?.name ?? root.slice(root.lastIndexOf('/') + 1);
+  const repoName = (root: string) => opts.repos.find(r => r.root === root)?.name ?? repositoryName(root);
   const make = (list: Change[], prefix: string): TreeNode<NodeData>[] =>
     buildDirectoryTree(list, c => fileNode(c, { key: opts.fileKey, checkable: opts.checkable, repoName, flat: !opts.groupByDirectory }), prefix, {
       flat: !opts.groupByDirectory,
