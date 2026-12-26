@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.3
+
+- Shorten branch deletion prompts by hiding repository paths and redundant remote labels. Show repository names only when deleting across multiple repositories.
+
 ## 0.5.2
 
 - Hide deleted upstream branches in the Commit and Git Log views after pruning, including rows shared across repositories.
