@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.5
+
+- Hide full repository paths in branch operations, repository pickers, Git Log tooltips and Git console command prefixes. Number repositories with the same name to distinguish them.
+
 ## 0.5.4
 
 - Treat selected file names literally so Git operations on paths such as `[id].ts` leave matching siblings untouched.
