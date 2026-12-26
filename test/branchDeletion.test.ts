@@ -53,6 +53,7 @@ test('cancel does not mutate refs; duplicate selections prompt and delete once, 
   options.accept = 'Delete';
   await run(local('a'), local('a'), local('b'), local('main'), local('missing'));
   assert.equal(prompts.length, 2);
+  assert.equal(prompts[1], 'Local · a\nLocal · b\nSkipped: 2');
   assert.deepEqual(reports, ['Deleted: 2. Skipped: 0. Unavailable or failed: 2.']);
   assert.ok(exists('main') && !exists('a') && !exists('b'));
 });
@@ -109,6 +110,8 @@ test('one push handles partial success, a stale lease, a same-name tag and unsel
   await run(remote('a'), remote('b'));
   assert.equal(prompts.length, 1);
   assert.equal(pushes, 1);
+  assert.ok(prompts[0].endsWith('\norigin/a\norigin/b'));
+  assert.ok(!prompts[0].includes(repo.root));
   assert.deepEqual(reports, ['Deleted: 1. Skipped: 0. Unavailable or failed: 1.']);
   assert.equal(git('-C', server, 'branch', '--list', 'a'), '');
   assert.equal(git('-C', server, 'rev-parse', 'refs/heads/b'), git('rev-parse', 'main'));
@@ -143,6 +146,7 @@ test('same branch name in two repositories prompts once and refreshes each repos
   const ctx = { repos: { get: (root: string) => [a.repo, b.repo].find(r => r.root === root) } } as unknown as Ctx;
   await deleteBranches(ctx, [a.local('topic'), b.local('topic')]);
   assert.equal(b.prompts.length, 1);
+  assert.equal(b.prompts[0], `${a.repo.name} · Local · topic\n${b.repo.name} · Local · topic`);
   assert.equal(refreshes, 2);
   assert.ok(!a.exists('topic') && !b.exists('topic'));
 });

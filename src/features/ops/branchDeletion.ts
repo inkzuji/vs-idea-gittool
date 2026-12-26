@@ -30,8 +30,8 @@ function group<T, K>(items: T[], key: (item: T) => K) {
   return groups;
 }
 
-function label(b: DeleteTarget) {
-  return `${b.root} · ${b.type === 'local' ? translate('Local') : translate('Remote')} · ${b.name}`;
+function label(b: DeleteTarget, repository = b.root) {
+  return [repository, b.type === 'local' ? translate('Local') : '', b.name].filter(Boolean).join(' · ');
 }
 
 // Read the actual refs, including worktree occupancy and the configured upstream even after pruning.
@@ -95,10 +95,13 @@ async function prepare(ctx: Ctx, targets: DeleteTarget[], errors: string[]) {
 async function confirmDeletion(items: Branch[], errors: string[]) {
   const unsafe = items.filter(b => b.unmerged);
   const safe = items.filter(b => !b.unmerged);
-  const list = items.map(b => label(b) + (b.unmerged ? ` — ${translate('{0} unmerged commits', b.unmerged)}` : ''));
+  const repos = [...new Set(items.map(b => b.repo))];
+  const names = new Map(repos.map((repo, i) => [repo, repos.some(r => r !== repo && r.name === repo.name) ? `${repo.name} (${i + 1})` : repo.name]));
+  const list = items.map(b => label(b, repos.length > 1 ? names.get(b.repo)! : '') + (b.unmerged ? ` — ${translate('{0} unmerged commits', b.unmerged)}` : ''));
   const remote = items.filter(b => b.type === 'remote').length;
   const summary = translate('Delete branches? Local: {0}, remote: {1}', items.length - remote, remote);
-  const lines = [...list, ...errors.map(e => `${translate('Skipped')}: ${e}`)];
+  const lines = [...list];
+  if (errors.length) lines.push(`${translate('Skipped')}: ${errors.length}`);
   const detail = [
     remote && translate('Remote deletion affects other collaborators.'),
     unsafe.length && translate('Force deletion may discard unmerged commits.'),
