@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.5.4
+
+- Treat selected file names literally so Git operations on paths such as `[id].ts` leave matching siblings untouched.
+- Keep shelf patches compatible with `diff.noprefix`, reject incomplete patches before changing files, and warn when local changes cannot be restored after an update.
+- Restore pre-existing manual edits when discarding a partial merge and protect external edits made during the merge session.
+- Use the original commit message for pure renames and report when a separate move commit succeeds but the following commit fails.
+- Preserve hidden Git Log column positions during reordering and prevent modified mouse gestures from starting a column drag.
+
 ## 0.5.3
 
 - Shorten branch deletion prompts by hiding repository paths and redundant remote labels. Show repository names only when deleting across multiple repositories.
