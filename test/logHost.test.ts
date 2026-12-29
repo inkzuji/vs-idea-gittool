@@ -3,7 +3,39 @@ import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
 import { parseBlamePorcelain } from '../src/features/log/annotate';
 import { parseNameStatus } from '../src/features/log/details';
-import { parseDate, remoteWebUrl } from '../src/features/log/logTab';
+import * as vscode from 'vscode';
+import type { Ctx } from '../src/context';
+import type { Repository } from '../src/git/repository';
+import { EMPTY_FILTERS } from '../src/features/log/filters';
+import { LogTab, parseDate, remoteWebUrl } from '../src/features/log/logTab';
+
+test('filtered branch heads and commits stay silent until the user changes the filters', async t => {
+  const hash = execSync('git rev-parse HEAD', { encoding: 'utf8' }).trim();
+  const repo = {
+    root: process.cwd(), info: { headHash: hash }, refs: [{ name: 'topic', hash }],
+    exec: async () => ({ exitCode: 0, stdout: hash }),
+  } as unknown as Repository;
+  const ctx = { repos: { onDidChangeRepository() {}, onDidChangeRepositories() {} } } as unknown as Ctx;
+  const filters = { ...EMPTY_FILTERS, paths: ['nonexistent-filtered-path'] };
+  const tab = new LogTab(ctx, repo, { root: repo.root, mode: 'log', filters, options: { sort: 'date', firstParent: false } });
+  t.after(() => tab.dispose());
+  const warning = t.mock.method(vscode.window, 'showWarningMessage', async () => undefined);
+  const command = t.mock.method(vscode.commands, 'executeCommand', async () => undefined);
+  await tab.setFilters(filters, tab.state.options);
+  for (const query of [{ hash }, { hash }, 'topic', hash, hash.slice(0, 8)]) {
+    assert.equal(await tab['find'](query), undefined);
+  }
+  assert.equal(warning.mock.callCount(), 0);
+  assert.equal(command.mock.callCount(), 0);
+  assert.deepEqual(tab.state.filters, filters);
+
+  await tab.setFilters(EMPTY_FILTERS, tab.state.options);
+  const result = await tab['find'](hash);
+  assert.equal(result?.hash, hash);
+  assert.deepEqual(await tab['find']({ hash }), result);
+  assert.deepEqual(await tab['find']('topic'), result);
+  assert.equal(warning.mock.callCount(), 0);
+});
 
 test('remote URLs map to web URLs', () => {
   assert.equal(remoteWebUrl('git@github.com:detachhead/rebased.git'), 'https://github.com/detachhead/rebased');

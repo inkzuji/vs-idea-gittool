@@ -26,7 +26,7 @@ import {
 import { Change, Ref } from '../../shared/types';
 import { containingBranches, EMPTY_TREE, loadChanges, loadChangesToParents, loadDetails, parseNameStatus } from './details';
 import { fileDiff } from './fileDiff';
-import { EMPTY_FILTERS, filtersTitle, LogFilters, LogOptions } from './filters';
+import { filtersTitle, LogFilters, LogOptions } from './filters';
 import { addCommitsToRemoteBranch, dropSelectedChanges, EditResult, extractSelectedChanges, InMemoryError, MergeConflictError, undoEdit } from './inMemory';
 import { LogModel } from './model';
 import { normalizeColumnOrder } from '../../shared/logColumns';
@@ -146,7 +146,7 @@ export class LogTab implements vscode.Disposable {
       contextInfo: (hashes: string[]) => this.contextInfo(hashes),
       saveSettings: (s: LogUiSettings) => this.saveSettings(s),
       authors: () => this.authors(),
-      find: (p: string | { q: string; label?: string }) => (typeof p === 'string' ? this.find(p) : this.find(p.q, p.label)),
+      find: (query: string | { hash: string }) => this.find(query),
       commitAction: (p: { id: string; hashes: string[]; arg?: string }) => this.commitAction(p.id, p.hashes, p.arg),
       changeAction: (p: { id: string; changes: Change[]; left: string; right: string; hashes: string[] }) => this.changeAction(p.id, p.changes, p.left, p.right, p.hashes),
       deleteBranches: (targets: DeleteTarget[]) => deleteBranches(this.ctx, targets),
@@ -379,38 +379,23 @@ export class LogTab implements vscode.Disposable {
     return [...seen].slice(0, 300);
   }
 
-  /** Finds a commit or reference. label names it in the messages (e.g. the branch whose head hash is q). */
-  private async find(q: string, label?: string): Promise<{ index: number; hash: string } | undefined> {
-    let hash: string | undefined;
+  private async resolveCommit(q: string): Promise<string | undefined> {
     for (const repo of this.model.repositories) {
       const ref = repo.refs.find(r => r.name === q || r.fullName === q);
-      hash = ref?.hash;
-      if (!hash) {
-        const r = await repo.exec(['rev-parse', '-q', '--verify', `${q}^{commit}`], { allowFailure: true, quiet: true });
-        if (r.exitCode === 0) hash = r.stdout.trim();
-      }
-      if (hash) break;
+      if (ref?.hash) return ref.hash;
+      const r = await repo.exec(['rev-parse', '-q', '--verify', `${q}^{commit}`], { allowFailure: true, quiet: true });
+      if (r.exitCode === 0) return r.stdout.trim();
     }
-    if (!hash) {
-      void vscode.window.showWarningMessage(translate('{0} not found', q));
-      return undefined;
-    }
-    const i = await this.findIndex(hash);
-    if (i < 0) {
-      const viewAndReset = translate('View and reset filters');
-      const viewInNewTab = translate('View in new tab');
-      const name = label ?? (/^[0-9a-f]{40}$/i.test(q) ? q.slice(0, 8) : q);
-      const pick = await vscode.window.showWarningMessage(translate("Commit or reference '{0}' doesn't match the filters", name), viewAndReset, viewInNewTab);
-      if (pick === viewAndReset) {
-        await this.setFilters({ ...EMPTY_FILTERS }, this.state.options);
-        this.conn?.post('filtersReset', { filters: this.state.filters });
-        const j = await this.model.find(hash);
-        return j >= 0 ? { index: j, hash } : undefined;
-      }
-      if (pick === viewInNewTab) await vscode.commands.executeCommand('ideagittool.log.selectCommit', { root: this.repo.root, hash, newTab: true });
-      return undefined;
-    }
-    return { index: i, hash: this.model.rows[i].commit.hash };
+    void vscode.window.showWarningMessage(translate('{0} not found', q));
+    return undefined;
+  }
+
+  /** A valid commit outside the current filters is a silent miss. */
+  private async find(query: string | { hash: string }): Promise<{ index: number; hash: string } | undefined> {
+    const hash = typeof query === 'string' ? await this.resolveCommit(query) : query.hash;
+    if (!hash) return undefined;
+    const index = await this.findIndex(hash);
+    return index >= 0 && this.model.rows[index]?.commit.hash === hash ? { index, hash } : undefined;
   }
 
   // ------------------------------------------------------------------ highlighters and columns

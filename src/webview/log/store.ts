@@ -85,11 +85,6 @@ class LogStore {
       this.resetRows(d.total, d.done, d.gen);
       this.emit();
     });
-    on('filtersReset', (d: { filters: LogFiltersDto }) => {
-      this.filters = d.filters;
-      this.resetRows(0, false);
-      void this.ensureRows(0, CHUNK);
-    });
     await this.ensureRows(0, CHUNK);
     this.loading = false;
     if (this.init.select) {
@@ -244,7 +239,8 @@ class LogStore {
     if (i < 0) return;
     if (!this.rows.has(i)) await this.ensureRows(i - CHUNK / 2, i + CHUNK / 2);
     const row = this.rows.get(i);
-    if (!row) return;
+    // The filter may have changed while the host was locating this commit.
+    if (!row || (opts.hash && row.h !== opts.hash)) return;
     if (opts.shift && this.anchor >= 0) {
       const sel = new Set<string>();
       await this.ensureRows(Math.min(this.anchor, i), Math.max(this.anchor, i) + 1);
