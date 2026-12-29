@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.6
+
+- Keep the current Git Log filters and selection without showing a warning when a branch or commit falls outside the filtered results.
+
 ## 0.5.5
 
 - Hide full repository paths in branch operations, repository pickers, Git Log tooltips and Git console command prefixes. Number repositories with the same name to distinguish them.
