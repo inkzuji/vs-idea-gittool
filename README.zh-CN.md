@@ -15,7 +15,7 @@
 
 - **用三栏合并窗口解决冲突。** 合并、变基或 cherry-pick 停下来时，直接弹出冲突对话框：Yours、可编辑的 Result 和 Theirs 并排显示，还可以一键解决所有简单冲突。
 - **在日志里改历史。** 在提交图上右键，就能 fixup、squash、drop、改提交信息，或开始交互式变基。
-- **勾选哪些文件就提交哪些。** 不用管暂存区，用 changelist 和 shelf 把不同的工作分开。
+- **勾选哪些文件就提交哪些。** 默认不用管暂存区，用 changelist 和 shelf 把不同的工作分开；需要时可以在设置里启用暂存区。
 
 此外还有 Local History、行内 blame、多仓库日志、worktree，以及一个显示所有 git 命令的控制台。完整列表见[功能](#功能)。
 
@@ -71,10 +71,11 @@ code --install-extension ideagittool-*.vsix
 - 行内提交信息（Inline blame）：在光标所在行的行尾，用浅色斜体显示"提交者, 日期, 时间 • 提交描述"，鼠标悬停可跳到日志或查看 diff（设置 `ideagittool.inlineBlame.enabled`，命令 *Toggle Inline Git Blame*）。
 - 长连线折叠、GPG 签名列、diff 预览（并排 / 合并视图）、折叠 / 展开线性分支、Not Cherry-Picked Commits、Show My Branches。
 - 多仓库合并日志（按仓库着色）、按仓库分组；在提交的文件列表里直接丢弃或拆分部分改动（Drop / Extract Selected Changes）、Add Commits to Remote Branch。
+- 单击某一条线性分支可以单独折叠或展开它。父提交或子提交不止一个时，*Go to Parent / Child Commit* 让你选择，并且能跳到尚未加载的提交。同一个提交出现在两个仓库里时是两行，操作落在它所属的仓库。
 
 **Commit 工具窗口**（活动栏）
 - Commit / Shelf / Stash / Branches 四个标签页。支持 changelist、未跟踪文件、合并冲突分组、复选框、Group By、快速搜索、拖放。打开 *Show Diff Preview*（⋮ 选项菜单）后，单击或用方向键选中文件即可预览其差异，同 IntelliJ 的差异预览。
-- Amend（也能修改更早的提交）、提交信息历史、Commit / Commit and Push…，提交选项（Author、Sign-off、为文件移动额外生成一个提交）。和 IntelliJ 一样不经过暂存区，只提交勾选的文件。
+- Amend（也能修改更早的提交）、提交信息历史、Commit / Commit and Push…，提交选项（Author、Sign-off、为文件移动额外生成一个提交）。默认和 IntelliJ 一样不经过暂存区，只提交勾选的文件；启用暂存区后改为提交已暂存的内容。
 - **使用 AI 生成提交消息**：消息历史旁的星光按钮把勾选文件的 diff 发给配置的 AI 提供方——OpenAI 兼容端点（OpenAI、DeepSeek、Kimi、Qwen、Ollama、LM Studio、内网网关）或 Anthropic Messages API——生成过程流式填入消息框，同 IntelliJ 的 AI Assistant。风格跟随仓库近期提交和 `ideagittool.ai.language`；`ideagittool.ai.prompt` 可整体替换内置指令（例如改成 Conventional Commits 格式）；diff 超过 `ideagittool.ai.maxDiffChars` 会截断。生成期间输入框只读、Commit 禁用；取消或失败会恢复原消息。API 密钥可选、按提供方存放在 SecretStorage（命令 *Set API Key for AI Commit Messages…*）；留空则请求不带认证头（适配内网网关）。
 - Shelve / Unshelve（未跟踪文件也能搁置）、Stash / Unstash 对话框、Rollback、Add to VCS、Add to .gitignore。
 - 冲突对话框采用 IntelliJ 的迭代模式（Rebased 的默认设置）：
@@ -98,6 +99,9 @@ code --install-extension ideagittool-*.vsix
   - 想用 VS Code 自带的合并编辑器，可打开设置 `ideagittool.merge.useVsCodeMergeEditor`。
 - 资源管理器和编辑器标签页按 IntelliJ 的颜色显示文件的 Git 状态。
 - Rollback File…、Remove from VCS、Revert Resolved、Copy Path/Reference…、Create Patch 对话框。
+- **按块或按行选择要提交的更改**：在修改过的文本文件上右键，选 *Select Changes to Commit…*，在差异里勾选代码块或具体的行。没有勾选的更改留在工作区，已经暂存的内容保持不变；同一个文件的不同更改块可以放进不同的更改列表。
+- **可选的暂存区**（`ideagittool.commit.stagingArea`，默认关闭）：开启后分为 Staged / Unstaged 两组，可以暂存或取消暂存整个文件，也可以只暂存某个更改块；提交时只提交勾选的已暂存内容。*Compare HEAD, Staged and Local Versions* 并排比较三个版本，中间的已暂存版本可以直接编辑。切换模式时保留原有的更改列表。
+- **可选的提交检查**（默认全部关闭）：提交前对所选文件重新格式化代码、优化导入、检查 VS Code 报告的错误和新增的 TODO，或运行一个 VS Code 任务。按块提交和暂存提交不会被改写，只做只读检查；不受信任的工作区不运行任何检查。在齿轮菜单的 *Commit Checks…* 里配置。
 
 **Local History（本地历史）**
 - 在保存、新建、删除、重命名以及外部改动（包括 git 操作）时自动记录快照，git 操作前会打上 "Before Update" 这类标签。
@@ -110,6 +114,10 @@ code --install-extension ideagittool-*.vsix
 - Update Project 可用 Stash 或 Shelve 先清理工作区；支持 Reset to the Remote Branch 和 Update Force-Pushed Branch（上游被强推后的更新）。
 - Worktrees 视图和 New Worktree 对话框；多仓库时可同步执行分支操作。
 - 所有 git 命令都会显示在 *IdeaGitTool: Git Console* 输出面板中。
+- **受保护分支**（`ideagittool.protectedBranches`，默认 `main;master`）：用分号分隔分支名或正则表达式。不允许向受保护的分支强制推送，也不能改写已经推送到受保护分支的提交。
+- **多仓库的分支操作**：在多个仓库上同步执行分支操作时，先检查所有仓库再动手；部分仓库失败时列出每个仓库的结果，并提供撤销已成功仓库的选项。撤销只在本地进行，操作之后 HEAD 或工作区有了新的改动时拒绝撤销。
+- **Update Info**（更新信息）：更新项目后列出每个仓库的结果，选中一个仓库可以查看这次更新带进来的提交。由 `ideagittool.update.showInfo` 控制，默认在更新后自动打开。
+- **自动获取**（`ideagittool.fetch.autoFetch`，默认关闭）：在后台定期从所有远程获取，间隔由 `ideagittool.fetch.intervalMinutes` 决定。
 
 ## 设置
 
@@ -118,7 +126,7 @@ code --install-extension ideagittool-*.vsix
   - `vscode`（默认）：所有视图和对话框都按 VS Code 原生样式绘制，按钮、输入框、复选框、列表、菜单、悬停提示、滚动条、字体和颜色都取自当前 VS Code 主题，单色图标使用主题的图标颜色。
   - `intellij`：保留 IntelliJ New UI 的外观（IntelliJ 的浅色/深色配色和控件形状）。
   - 两种外观的布局和功能完全相同，`scripts/layout-check.mjs` 会检查元素位置没有变化。
-- `ideagittool.log.showInEditor`、`ideagittool.log.openOnStartup`、`ideagittool.commit.gpgSign`、`ideagittool.commit.skipHooks`、`ideagittool.ai.*`、`ideagittool.updateMethod`、`ideagittool.push.*`、`ideagittool.annotate.*`、`ideagittool.branches.*` 等。在设置编辑器里搜索 "ideagittool" 可以看到全部设置。
+- `ideagittool.log.showInEditor`、`ideagittool.log.openOnStartup`、`ideagittool.commit.gpgSign`、`ideagittool.commit.skipHooks`、`ideagittool.ai.*`、`ideagittool.updateMethod`、`ideagittool.push.*`、`ideagittool.fetch.*`、`ideagittool.protectedBranches`、`ideagittool.update.showInfo`、`ideagittool.commit.stagingArea`、`ideagittool.commit.checks.*`、`ideagittool.annotate.*`、`ideagittool.branches.*` 等。在设置编辑器里搜索 "ideagittool" 可以看到全部设置。
 - `ideagittool.inlineBlame.enabled`（默认开启）：在光标所在行的行尾显示该行最后一次提交的信息。打开 *Annotate with Git Blame* 时会自动隐藏。
 - `ideagittool.merge.handleConflicts`（默认 `ask`）：工作区里第一次出现冲突时询问一次，是否由 IdeaGitTool 代替 VS Code 自带的冲突界面处理冲突。同意（或设为 `always`）后，会在用户设置里关闭 `merge-conflict.codeLens.enabled`、`merge-conflict.decorators.enabled`，以及你手动打开过的 `git.mergeEditor`。设为 `never` 则不改动 VS Code 的设置；未经你同意绝不修改。命令 *Restore VS Code's Built-in Merge Conflict UI* 可恢复原来的值。git 扩展自带的 *Resolve in Merge Editor* 按钮没有对应的设置，无法隐藏。
 - `ideagittool.dialogs.openInNewWindow`（默认关闭）：对话框和合并窗口改为在独立窗口中打开，像 IntelliJ 的浮动对话框一样，而不是编辑器标签页。对话框关闭时窗口也随之关闭。

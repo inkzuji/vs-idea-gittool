@@ -161,7 +161,7 @@
   "config.merge.contextLines.enumDescriptions.3": "8 行",
   "config.merge.contextLines.enumDescriptions.4": "不折叠",
   "config.localHistory.enabled.description": "记录本地历史记录：文件保存、创建、删除、重命名和外部更改（git 操作）。",
-  "config.localHistory.retentionDays.description": "本地历史记录的保留天数（IntelliJ：“本地历史记录保留 N 个工作日”）。",
+  "config.localHistory.retentionDays.description": "保留最近这么多个有文件改动的天数（IntelliJ：“本地历史记录保留 N 个工作日”）。设为 0 可停止记录。",
   "config.log.showInEditor.description": "像 Rebased 一样在编辑器窗口中显示日志。关闭时（默认），日志显示在底部的“Git”面板中，与 JetBrains IDE 相同。",
   "config.log.openOnStartup.description": "打开包含 Git 仓库的工作区时显示 Git 日志（在“Git”面板中，或在设置 ideagittool.log.showInEditor 时显示在编辑器中）。",
   "config.annotate.showAuthor.description": "使用 Git Blame 注解：显示作者。",

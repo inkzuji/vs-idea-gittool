@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Changed behaviour
+
+- Update Project opens Update Info after every update, where it used to show a notification with a "View Commits" button. Turn it off with `ideagittool.update.showInfo`.
+- `ideagittool.localHistory.retentionDays` now also accepts 0, which stops recording Local History. The lowest value used to be 1.
+- Commit and Push follows `ideagittool.push.showDialogForCommitAndPush`: with "never" it pushes without the Push dialog when the branch is pushed to its own upstream, with "protected" only when the target is a protected branch. The default, "always", shows the dialog as before.
+
 ### Commit
 
 - Select changes to commit by chunk or by line in a modified text file ("Select Changes to Commit…"). Unselected changes and already staged content are kept. Chunks of one file can go to different changelists.
@@ -19,7 +25,7 @@
 - Interactive rebase refuses reordering and non-adjacent squashes when the history contains merge commits instead of silently ignoring them, and folds adjacent commits into the right one.
 - Branch operations on several repositories check every repository first, report the result per repository and offer to undo the ones that succeeded when another one fails. "Branches have diverged" is shown when the repositories are not on the same branch.
 - Optional automatic fetch in the background (`ideagittool.fetch.autoFetch`, off by default).
-- Update Info shows the result of each repository after an update, with the commits of the selected one.
+- Update Info shows the result of each repository after an update, with the commits of the selected one. It opens automatically after Update Project (`ideagittool.update.showInfo`, on by default).
 - Checkout Tag or Revision asks which repository to use instead of taking the first one.
 
 ### Git Log
