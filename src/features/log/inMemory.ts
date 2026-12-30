@@ -116,7 +116,7 @@ export async function treeWithPathsFrom(repo: Repository, tree: string, from: st
     await repo.exec(['read-tree', tree], { env, quiet: true });
     const entries = new Map<string, string>();
     if (from) {
-      const ls = await repo.execText(['ls-tree', '-r', '-z', '--full-tree', from, '--', ...paths], { quiet: true });
+      const ls = await repo.execText(['--literal-pathspecs', 'ls-tree', '-r', '-z', '--full-tree', from, '--', ...paths], { quiet: true });
       for (const e of splitNul(ls)) {
         const tab = e.indexOf('\t');
         const [mode, , sha] = e.slice(0, tab).split(' ');

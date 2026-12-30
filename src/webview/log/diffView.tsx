@@ -9,6 +9,7 @@ import { t } from '../lib/l10n';
 import { anchorAt, showMenu } from '../lib/menu';
 import { call } from '../lib/rpc';
 import { changeAction } from './menus';
+import { changeRevisions, matchesPaths } from './changeSelection';
 import { store, useStore } from './store';
 
 function Text({ s, from, to, kind }: { s: string; from?: number; to?: number; kind: Kind }) {
@@ -102,14 +103,15 @@ function Unified({ items, onExpand }: { items: Item[]; onExpand: () => void }) {
  */
 export function DiffPreview() {
   const s = useStore();
-  const change = s.previewChange ?? s.details?.changes[0];
   const settings = s.settings;
+  const visible = (file: Change) => !settings.showOnlyAffectedChanges || !s.filters.paths.length || matchesPaths(file, s.filters.paths, s.root);
+  const change = s.previewChange && visible(s.previewChange) ? s.previewChange : s.details?.changes.find(visible);
   const [diff, setDiff] = useState<FileDiffResult | undefined>();
   const [loading, setLoading] = useState(false);
   const [full, setFull] = useState(false);
   const body = useRef<HTMLDivElement>(null);
   const d = s.details;
-  const revs = change && d ? (d.revs?.[change.root] ?? { left: d.left, right: d.right }) : undefined;
+  const revs = change && d ? changeRevisions(d, [change]) : undefined;
   const collapse = settings.diffCollapseUnchanged && !full;
 
   useEffect(() => setFull(false), [change, d]);

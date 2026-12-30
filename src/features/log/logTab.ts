@@ -1,5 +1,7 @@
+import { ensureUnprotected } from '../ops/protection';
+import { runRefAction } from '../ops/branches';
+import { logHash } from '../../shared/logIdentity';
 import { repositoryLabel } from '../../shared/repositoryLabel';
-import { deleteBranches, DeleteTarget } from '../ops/branchDeletion';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
@@ -104,11 +106,12 @@ export class LogTab implements vscode.Disposable {
   private tabRepos(): Repository[] {
     if (!this.state.multi) return [this.repo];
     const all = this.ctx.repos.repositories;
-    return all.length ? [this.repo, ...all.filter(r => r !== this.repo)] : [this.repo];
+    if (!all.includes(this.repo) && all.length) this.repo = all[0];
+    return all.includes(this.repo) ? [this.repo, ...all.filter(r => r !== this.repo)] : [];
   }
 
   private get multi() {
-    return !!this.state.multi && this.model.repositories.length > 1;
+    return this.model.repositories.length > 1;
   }
 
   get title(): string {
@@ -122,15 +125,15 @@ export class LogTab implements vscode.Disposable {
     return this.repo.root;
   }
 
-  /** Repository of a commit shown in this tab. */
-  private repoOf(hash: string | undefined): Repository {
-    if (!hash || !this.multi) return this.repo;
-    const root = this.model.rootOf(hash);
-    return (root && this.ctx.repos.get(root)) || this.repo;
+  /** An old selection must never silently resolve to a different repository. */
+  private repoOf(key: string): Repository {
+    return this.repoByRoot(this.model.rootOf(key));
   }
 
   private repoByRoot(root: string | undefined): Repository {
-    return (root && this.model.repositories.find(r => r.root === root)) || this.repo;
+    const repo = this.model.repositories.find(r => r.root === root);
+    if (!repo) throw new Error(translate('The repository is not available any more'));
+    return repo;
   }
 
   /** Attaches the webview (panel or view). */
@@ -146,10 +149,10 @@ export class LogTab implements vscode.Disposable {
       contextInfo: (hashes: string[]) => this.contextInfo(hashes),
       saveSettings: (s: LogUiSettings) => this.saveSettings(s),
       authors: () => this.authors(),
-      find: (query: string | { hash: string }) => this.find(query),
+      find: (query: string | { hash: string; root?: string }) => this.find(query),
+      relatives: (p: { key: string; direction: 'parent' | 'child' }) => this.relatives(p.key, p.direction),
       commitAction: (p: { id: string; hashes: string[]; arg?: string }) => this.commitAction(p.id, p.hashes, p.arg),
       changeAction: (p: { id: string; changes: Change[]; left: string; right: string; hashes: string[] }) => this.changeAction(p.id, p.changes, p.left, p.right, p.hashes),
-      deleteBranches: (targets: DeleteTarget[]) => deleteBranches(this.ctx, targets),
       branchAction: (p: { id: string; name: string; type: string; root?: string; roots?: string[] }) => this.branchAction(p.id, p.name, p.type, p.root, p.roots),
       command: (p: { id: string; args?: unknown }) => vscode.commands.executeCommand(p.id, p.args),
       pickPaths: () => this.pickPaths(),
@@ -216,9 +219,8 @@ export class LogTab implements vscode.Disposable {
   private reset(): Promise<void> {
     const p = this.model.reset(this.state.filters, this.state.options, this.meAuthors());
     this.resetting = p;
-    void p.finally(() => {
-      if (this.resetting === p) this.resetting = undefined;
-    });
+    const finish = () => { if (this.resetting === p) this.resetting = undefined; };
+    void p.then(finish, finish);
     return p;
   }
 
@@ -229,8 +231,14 @@ export class LogTab implements vscode.Disposable {
   private toRow(i: number, showLongEdges: boolean): RowData {
     const { commit: c, graph, inHead } = this.model.rows[i];
     const g = visualizeRow(graph, i, this.model.segments, showLongEdges);
+    for (const edge of g.edges) {
+      if (edge.seg !== undefined && !edge.arrow) edge.fragment = this.model.segmentFragment(edge.seg);
+    }
     const row: RowData = { h: c.hash, p: c.parents, s: c.subject, an: c.authorName, ae: c.authorEmail, at: c.authorDate, cn: c.committerName, ct: c.commitDate, refs: c.refs, g, b: inHead };
-    if (this.multi) row.r = this.model.repositories.findIndex(r => r.root === c.root);
+    if (this.multi) {
+      row.r = this.model.repositories.findIndex(r => r.root === c.root);
+      row.k = this.model.key(c.hash, c.root);
+    }
     return row;
   }
 
@@ -248,6 +256,7 @@ export class LogTab implements vscode.Disposable {
   }
 
   async setFilters(filters: LogFilters, options: LogOptions) {
+    this.historyPaths = undefined;
     this.state = { ...this.state, filters, options };
     this.persist();
     await this.reset();
@@ -261,7 +270,10 @@ export class LogTab implements vscode.Disposable {
 
   async refresh() {
     this.historyPaths = undefined;
-    await this.reset();
+    const reset = this.reset();
+    const gen = this.model.generation;
+    await reset;
+    if (gen !== this.model.generation) return;
     const event: RefreshEvent = {
       refs: this.allRefs(),
       head: this.head(),
@@ -274,79 +286,119 @@ export class LogTab implements vscode.Disposable {
   }
 
   /** Selects a commit in this tab (navigates). Returns false when not found in the log. */
-  async select(hash: string): Promise<boolean> {
-    const i = await this.findIndex(hash);
+  async select(hash: string, root = this.repo.root): Promise<boolean> {
+    if (!this.model.repositories.some(r => r.root === root)) return false;
+    const i = await this.findIndex(this.model.key(hash, root));
     if (i < 0) return false;
-    this.conn?.post('select', { hash: this.model.rows[i].commit.hash, index: i, total: this.model.rows.length });
+    const commit = this.model.rows[i]?.commit;
+    if (!commit || commit.root !== root || !commit.hash.startsWith(hash)) return false;
+    this.conn?.post('select', { hash: this.model.key(commit.hash, root), index: i, total: this.model.rows.length });
     return true;
   }
 
   /** Finds a commit; expands collapsed linear branches when the commit is hidden by them. */
   private async findIndex(hash: string): Promise<number> {
-    let i = await this.model.find(hash);
-    if (i < 0 && this.state.options.collapseLinear && this.model.isHidden(hash)) {
-      await this.setFilters(this.state.filters, { ...this.state.options, collapseLinear: false });
+    while (this.resetting) await this.resetting;
+    const gen = this.model.generation;
+    const cached = this.model.indexOf(hash);
+    if (cached >= 0) return cached;
+    // Ordinary branch clicks stay silent. Offer cancellation only for a deep scan.
+    let i = await this.model.find(hash, this.model.rows.length + 2000);
+    if (i < 0 && gen === this.model.generation && !this.model.done && !this.model.isHidden(hash)) i = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: translate('Locating commit…'), cancellable: true },
+      (_, token) => this.model.find(hash, Infinity, () => token.isCancellationRequested),
+    );
+    if (gen !== this.model.generation) return -1;
+    // A hidden commit is inside a folded fragment: unfold that fragment so the commit can be shown.
+    const anchor = i < 0 ? this.model.fragment(hash) : undefined;
+    if (anchor) {
+      const options = this.state.options;
+      const overrides = new Set(options.linearOverrides);
+      // Folded = global option XOR override. The fragment is folded, so flipping its override unfolds it.
+      if (!overrides.delete(anchor)) overrides.add(anchor);
+      await this.setFilters(this.state.filters, { ...options, linearOverrides: [...overrides] });
       this.conn?.post('optionsChanged', { options: this.state.options, total: this.model.rows.length, done: this.model.done, gen: this.model.generation });
       i = await this.model.find(hash);
     }
     return i;
   }
 
+  /** Parents and children come from the host graph, independent of the Webview's current page. */
+  private async relatives(key: string, direction: 'parent' | 'child') {
+    const gen = this.model.generation;
+    const index = this.model.indexOf(key);
+    if (index < 0) return;
+    const { commit } = this.model.rows[index];
+    const candidates = direction === 'parent'
+      ? commit.parents.map(h => this.model.key(h, commit.root))
+      : this.model.childrenOf(key);
+    if (!candidates.length) return;
+    let hash = candidates[0];
+    if (candidates.length > 1) {
+      const picked = await vscode.window.showQuickPick(candidates.map(id => ({
+        id, label: logHash(id).slice(0, 8), description: this.model.rows[this.model.indexOf(id)]?.commit.subject,
+      })), { title: direction === 'parent' ? translate('Select Parent to Navigate') : translate('Select Child to Navigate') });
+      if (!picked || gen !== this.model.generation) return;
+      hash = picked.id;
+    }
+    return this.find({ hash });
+  }
+
   private groupByRepo(hashes: string[]): Map<Repository, string[]> {
     const groups = new Map<Repository, string[]>();
     for (const h of hashes) {
       const repo = this.repoOf(h);
-      groups.set(repo, [...(groups.get(repo) ?? []), h]);
+      const list = groups.get(repo) ?? [];
+      list.push(logHash(h));
+      groups.set(repo, list);
     }
     return groups;
   }
 
   private async details(hashes: string[], toParents?: boolean): Promise<DetailsResult> {
     const ordered = [...hashes].sort((a, b) => this.model.indexOf(a) - this.model.indexOf(b));
-    const parentsOf = (h: string) => this.model.rows[this.model.indexOf(h)]?.commit.parents;
     const groups = this.groupByRepo(ordered);
-    if (groups.size > 1) {
-      const details = [];
-      const changes: Change[] = [];
-      const revs: Record<string, { left: string; right: string }> = {};
-      for (const [repo, list] of groups) {
-        details.push(...(await loadDetails(repo, list.slice(0, 50))));
-        const r = await loadChanges(repo, list, parentsOf);
-        changes.push(...r.changes);
-        revs[repo.root] = { left: r.left, right: r.right };
-      }
-      details.sort((a, b) => this.model.indexOf(a.hash) - this.model.indexOf(b.hash));
-      const first = revs[this.repoOf(ordered[0]).root];
-      return { details, changes, left: first.left, right: first.right, revs };
-    }
-    const repo = this.repoOf(ordered[0]);
-    const details = await loadDetails(repo, ordered.slice(0, 50));
-    const { changes, left, right } = await loadChanges(repo, ordered, parentsOf);
+    const details = [];
+    const changes: Change[] = [];
+    const revs: NonNullable<DetailsResult['revs']> = {};
     let toParentsResult: DetailsResult['toParents'];
-    const single = ordered.length === 1 ? parentsOf(ordered[0]) : undefined;
-    if (toParents && single && single.length > 1) toParentsResult = await loadChangesToParents(repo, ordered[0], single);
-    return { details, changes, left, right, toParents: toParentsResult };
+    for (const [repo, list] of groups) {
+      const parentsOf = (h: string) => this.model.rows[this.model.indexOf(this.model.key(h, repo.root))]?.commit.parents;
+      details.push(...(await loadDetails(repo, list.slice(0, 50))));
+      const result = await loadChanges(repo, list, parentsOf);
+      changes.push(...result.changes);
+      revs[repo.root] = { left: result.left, right: result.right };
+      const parents = ordered.length === 1 && toParents ? parentsOf(list[0]) : undefined;
+      if (parents && parents.length > 1) toParentsResult = await loadChangesToParents(repo, list[0], parents);
+    }
+    const index = (c: { root: string; hash: string }) => this.model.indexOf(this.model.key(c.hash, c.root));
+    details.sort((a, b) => index(a) - index(b));
+    const first = Object.values(revs)[0];
+    return { details, changes, ...first, revs: groups.size > 1 ? revs : undefined, toParents: toParentsResult };
   }
 
-  private async containing(hash: string): Promise<string[]> {
-    const repo = this.repoOf(hash);
+  private async containing(key: string): Promise<string[]> {
+    const repo = this.repoOf(key);
+    const hash = logHash(key);
     const branches = await containingBranches(repo, hash);
     const inHead = await repo.exec(['merge-base', '--is-ancestor', hash, 'HEAD'], { allowFailure: true, quiet: true });
     if (inHead.exitCode === 0) branches.unshift('HEAD');
     return branches;
   }
 
-  private async contextInfo(hashes: string[]): Promise<ContextInfo> {
-    const repo = this.repoOf(hashes[0]);
-    const mixedRoots = this.groupByRepo(hashes).size > 1;
+  private async contextInfo(keys: string[]): Promise<ContextInfo> {
+    const repo = this.repoOf(keys[0]);
+    const mixedRoots = this.groupByRepo(keys).size > 1;
+    const hashes = keys.map(logHash);
     const isAncestor = async (a: string, b: string) => (await repo.exec(['merge-base', '--is-ancestor', a, b], { allowFailure: true, quiet: true })).exitCode === 0;
     let inHead = !repo.info.empty && !mixedRoots;
     let pushed = false;
     let hasMerges = false;
-    for (const h of hashes) {
+    for (const key of keys) {
+      const h = logHash(key);
       if (inHead && !(await isAncestor(h, 'HEAD'))) inHead = false;
       if (!mixedRoots && repo.info.upstream && (await isAncestor(h, '@{upstream}'))) pushed = true;
-      if ((this.model.rows[this.model.indexOf(h)]?.commit.parents.length ?? 0) > 1) hasMerges = true;
+      if ((this.model.rows[this.model.indexOf(key)]?.commit.parents.length ?? 0) > 1) hasMerges = true;
     }
     const refs = hashes.length === 1 ? repo.refs.filter(r => r.hash === hashes[0]).map(r => ({ ...r, root: repo.root })) : [];
     return {
@@ -376,26 +428,28 @@ export class LogTab implements vscode.Disposable {
         if (a) seen.add(a);
       }
     }
-    return [...seen].slice(0, 300);
+    return [...seen];
   }
 
   private async resolveCommit(q: string): Promise<string | undefined> {
     for (const repo of this.model.repositories) {
+      if (this.state.filters.roots?.length && !this.state.filters.roots.includes(repo.root)) continue;
       const ref = repo.refs.find(r => r.name === q || r.fullName === q);
-      if (ref?.hash) return ref.hash;
+      if (ref?.hash) return this.model.key(ref.hash, repo.root);
       const r = await repo.exec(['rev-parse', '-q', '--verify', `${q}^{commit}`], { allowFailure: true, quiet: true });
-      if (r.exitCode === 0) return r.stdout.trim();
+      if (r.exitCode === 0) return this.model.key(r.stdout.trim(), repo.root);
     }
     void vscode.window.showWarningMessage(translate('{0} not found', q));
     return undefined;
   }
 
   /** A valid commit outside the current filters is a silent miss. */
-  private async find(query: string | { hash: string }): Promise<{ index: number; hash: string } | undefined> {
-    const hash = typeof query === 'string' ? await this.resolveCommit(query) : query.hash;
+  private async find(query: string | { hash: string; root?: string }): Promise<{ index: number; hash: string } | undefined> {
+    if (typeof query !== 'string' && query.root && !this.model.repositories.some(r => r.root === query.root)) return;
+    const hash = typeof query === 'string' ? await this.resolveCommit(query) : query.root ? this.model.key(query.hash, query.root) : query.hash;
     if (!hash) return undefined;
     const index = await this.findIndex(hash);
-    return index >= 0 && this.model.rows[index]?.commit.hash === hash ? { index, hash } : undefined;
+    return index >= 0 && this.model.indexOf(hash) === index ? { index, hash } : undefined;
   }
 
   // ------------------------------------------------------------------ highlighters and columns
@@ -426,8 +480,9 @@ export class LogTab implements vscode.Disposable {
         const [h, status, signer, key] = rec.replace(/^\n/, '').split('\0');
         if (!h || !status) continue;
         const info: SignatureInfo = { status, signer: signer || undefined, key: key || undefined };
-        this.signatureCache.set(h, info);
-        out[h] = info;
+        const id = this.model.key(h, repo.root);
+        this.signatureCache.set(id, info);
+        out[id] = info;
       }
     }
     return out;
@@ -443,7 +498,7 @@ export class LogTab implements vscode.Disposable {
       if (!repo.refs.some(r => r.name === branch || r.fullName === branch)) continue;
       const target = repo.info.branch ?? 'HEAD';
       const out = await repo.execText(['rev-list', '--cherry-pick', '--right-only', '--no-merges', `${target}...${branch}`], { quiet: true });
-      nonPicked.push(...out.split('\n').filter(Boolean));
+      nonPicked.push(...out.split('\n').filter(Boolean).map(h => this.model.key(h, repo.root)));
     }
     return { nonPicked };
   }
@@ -474,13 +529,15 @@ export class LogTab implements vscode.Disposable {
   // ------------------------------------------------------------------ actions
 
   private async commitAction(id: string, hashes: string[], arg?: string) {
-    const repo = this.repoOf(hashes[0]);
+    if (!hashes.length) return;
+    const keys = [...hashes].sort((a, b) => this.model.indexOf(a) - this.model.indexOf(b));
+    const ordered = keys.map(logHash);
+    if (id === 'copy') return vscode.env.clipboard.writeText(ordered.join(' '));
+    const repo = this.repoOf(keys[0]);
+    if (keys.some(key => this.repoOf(key) !== repo)) throw new Error(translate('Select commits from one repository'));
     const root = repo.root;
-    const ordered = [...hashes].sort((a, b) => this.model.indexOf(a) - this.model.indexOf(b));
     const run = (cmd: string, args: unknown) => vscode.commands.executeCommand(cmd, args);
     switch (id) {
-      case 'copy':
-        return vscode.env.clipboard.writeText(ordered.join(' '));
       case 'createPatch':
         return run('ideagittool.createPatch', { root, hashes: ordered });
       case 'cherryPick':
@@ -525,7 +582,7 @@ export class LogTab implements vscode.Disposable {
       case 'newTag':
         return run('ideagittool.createTag', { root, hash: ordered[0] });
       case 'showDiff':
-        return this.showCommitDiff(ordered);
+        return this.showCommitDiff(repo, ordered);
       case 'showInLog':
         return run('ideagittool.log.selectCommit', { root, hash: ordered[0] });
       case 'historyGet':
@@ -587,8 +644,9 @@ export class LogTab implements vscode.Disposable {
   private async pathsInHistory() {
     if (this.historyPaths) return this.historyPaths;
     const file = this.state.filters.lines?.path ?? this.state.filters.paths[0];
+    const start = this.state.filters.branches[0] ?? 'HEAD';
     const map = new Map<string, { path: string; oldPath?: string; status: string }>();
-    const out = await this.repo.execText(['log', '--follow', '--name-status', '-z', '--format=%x01%H', 'HEAD', '--', file], { quiet: true, allowFailure: true });
+    const out = await this.repo.execText(['--literal-pathspecs', 'log', '--follow', '--name-status', '-z', '--format=%x01%H', start, '--', file], { quiet: true, allowFailure: true });
     for (const rec of out.split('\x01').filter(Boolean)) {
       const [head, ...rest] = rec.split('\0').map(s => s.replace(/^\n/, ''));
       const status = rest[0]?.[0] ?? 'M';
@@ -610,7 +668,7 @@ export class LogTab implements vscode.Disposable {
     switch (id) {
       case 'historyGet': {
         const ok = await vscode.window.showWarningMessage(translate('Get revision {0} of {1}? Local changes will be overwritten.', hash.slice(0, 8), info.path), { modal: true }, translate('Get'));
-        if (ok) await this.repo.exec(['checkout', hash, '--', info.path]);
+        if (ok) await this.repo.exec(['--literal-pathspecs', 'checkout', hash, '--', info.path]);
         return;
       }
       case 'historyShowFile':
@@ -630,9 +688,8 @@ export class LogTab implements vscode.Disposable {
     }
   }
 
-  async showCommitDiff(hashes: string[]) {
-    const repo = this.repoOf(hashes[0]);
-    const { changes, left, right } = await loadChanges(repo, hashes.filter(h => this.repoOf(h) === repo), h => this.model.rows[this.model.indexOf(h)]?.commit.parents);
+  private async showCommitDiff(repo: Repository, hashes: string[]) {
+    const { changes, left, right } = await loadChanges(repo, hashes, h => this.model.rows[this.model.indexOf(this.model.key(h, repo.root))]?.commit.parents);
     await openMultiDiff(`${right.slice(0, 8)}`, changes, () => left, () => right);
   }
 
@@ -653,7 +710,9 @@ export class LogTab implements vscode.Disposable {
   }
 
   private async changeAction(id: string, changes: Change[], left: string, right: string, hashes: string[]) {
-    const repo = this.repoByRoot(changes[0]?.root);
+    if (!changes.length) return;
+    const repo = this.model.repositories.find(r => r.root === changes[0].root);
+    if (!repo || changes.some(c => c.root !== repo.root)) throw new Error(translate('Select files from one repository'));
     const root = repo.root;
     const leftRev = left === EMPTY_TREE ? REV_EMPTY : left;
     switch (id) {
@@ -685,7 +744,7 @@ export class LogTab implements vscode.Disposable {
       case 'revertSelected':
       case 'applySelected': {
         const paths = changes.flatMap(c => (c.oldPath ? [c.oldPath, c.path] : [c.path]));
-        const diff = await repo.exec(['diff', '--binary', leftRev === REV_EMPTY ? EMPTY_TREE : left, right, '--', ...paths], { quiet: true });
+        const diff = await repo.exec(['--literal-pathspecs', 'diff', '--binary', leftRev === REV_EMPTY ? EMPTY_TREE : left, right, '--', ...paths], { quiet: true });
         if (!diff.stdout.trim()) return;
         const args = ['apply', '--3way', '--whitespace=nowarn'];
         if (id === 'revertSelected') args.push('-R');
@@ -698,7 +757,10 @@ export class LogTab implements vscode.Disposable {
               ? translate('Revert of selected changes finished with conflicts: {0}', r.stderr.trim())
               : translate('Cherry-pick of selected changes finished with conflicts: {0}', r.stderr.trim());
           if (res?.remaining !== 0) void vscode.window.showWarningMessage(text);
-        } else void vscode.window.showInformationMessage(id === 'revertSelected' ? translate('Selected changes reverted') : translate('Selected changes applied'));
+        } else if (id === 'applySelected') {
+          await vscode.commands.executeCommand('ideagittool.assignPickedChanges', { root, paths });
+          void vscode.window.showInformationMessage(translate('Selected changes applied'));
+        } else void vscode.window.showInformationMessage(translate('Selected changes reverted'));
         return;
       }
       case 'dropSelected':
@@ -717,8 +779,8 @@ export class LogTab implements vscode.Disposable {
         if (answer !== get) return;
         const existing = changes.filter(c => c.status !== 'D').map(c => c.path);
         const deleted = changes.filter(c => c.status === 'D').map(c => c.path);
-        if (existing.length) await repo.exec(['checkout', right, '--', ...existing]);
-        if (deleted.length) await repo.exec(['rm', '-f', '--ignore-unmatch', '--', ...deleted]);
+        if (existing.length) await repo.exec(['--literal-pathspecs', 'checkout', right, '--', ...existing]);
+        if (deleted.length) await repo.exec(['--literal-pathspecs', 'rm', '-f', '--ignore-unmatch', '--', ...deleted]);
         await repo.refresh();
         return;
       }
@@ -737,6 +799,7 @@ export class LogTab implements vscode.Disposable {
       void vscode.window.showErrorMessage(translate('Could Not Drop Selected Changes: Another operation is in progress'));
       return;
     }
+    await ensureUnprotected(repo, [hash]);
     await this.runEdit(
       repo,
       'drop selected changes',
@@ -757,7 +820,7 @@ export class LogTab implements vscode.Disposable {
       void vscode.window.showErrorMessage(translate('Could Not Extract Selected Changes: Another operation is in progress'));
       return;
     }
-    const all = (await this.details([hash])).changes;
+    const all = (await this.details([this.model.key(hash, repo.root)])).changes;
     if (changes.length >= all.length) {
       void vscode.window.showWarningMessage(translate('Unable to extract all changes from the commit'));
       return;
@@ -769,6 +832,7 @@ export class LogTab implements vscode.Disposable {
       { title: translate('New Commit Message'), validate: (v: { message: string }) => (v.message.trim() ? true : translate('Specify commit message')) },
     );
     if (!message) return;
+    await ensureUnprotected(repo, [hash]);
     await this.runEdit(
       repo,
       'extract selected changes',
@@ -799,7 +863,7 @@ export class LogTab implements vscode.Disposable {
       return;
     }
     await this.refresh();
-    void this.select(result.focus);
+    void this.select(result.focus, repo.root);
     const undo = translate('Undo');
     const picked = await vscode.window.showInformationMessage(text.success, undo);
     if (picked !== undo) return;
@@ -815,15 +879,20 @@ export class LogTab implements vscode.Disposable {
     }
   }
 
-  /** With `roots` (a branch merged by name across repositories) the action runs root by root, like synchronous branch control. */
+  /**
+   * With `roots` (a branch merged by name across repositories) the action is a synchronous branch
+   * operation: every repository is checked before the first one is touched, and a partial failure can be undone.
+   */
   private async branchAction(id: string, name: string, type: string, root?: string, roots?: string[]) {
-    if (id === 'delete' && (type === 'local' || type === 'remote')) {
-      return deleteBranches(this.ctx, (roots?.length ? roots : [root ?? this.repo.root]).map(root => ({ root, name, type })));
-    }
     if (id === 'filter') return; // handled in the webview
-    if (roots && roots.length > 1 && id === 'newBranchFrom') return vscode.commands.executeCommand('ideagittool.createBranch', { roots, startPoint: name });
-    const command = `ideagittool.${type === 'tag' ? 'tag' : 'branch'}.${id}`;
-    for (const r of roots?.length ? roots : [root ?? this.repo.root]) await vscode.commands.executeCommand(command, { root: r, name, type });
+    // `root` is the first repository of a merged ref; without one the tab's repository stands in.
+    const first = root ?? roots?.[0] ?? this.repo.root;
+    const repo = this.model.repositories.find(r => r.root === first);
+    if (!repo) return;
+    // The ref is looked up in the repository it was clicked in; the other roots are validated by runRefAction.
+    const prefix = type === 'local' ? 'refs/heads/' : type === 'remote' ? 'refs/remotes/' : 'refs/tags/';
+    const ref = repo.refs.find(r => r.name === name && r.type === type) ?? { name, type, fullName: `${prefix}${name}`, hash: '' };
+    return runRefAction(this.ctx, repo, ref as Ref, `ideagittool.${type === 'tag' ? 'tag' : 'branch'}.${id}`, roots?.length ? roots : undefined);
   }
 
   private async pickPaths(): Promise<string[] | undefined> {

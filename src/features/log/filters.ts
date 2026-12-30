@@ -27,6 +27,8 @@ export interface LogOptions {
   noMerges?: boolean;
   /** Graph Options > Collapse Linear Branches. */
   collapseLinear?: boolean;
+  /** Fragment heads whose folded state differs from the global setting. */
+  linearOverrides?: string[];
 }
 
 export const EMPTY_FILTERS: LogFilters = { branches: [], users: [], paths: [], text: '', regex: false, matchCase: false };

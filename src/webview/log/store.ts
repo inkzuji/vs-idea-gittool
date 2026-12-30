@@ -1,3 +1,4 @@
+import { logKey } from '../../shared/logIdentity';
 import { repositoryName } from '../../shared/repositoryLabel';
 import { useEffect, useState } from 'preact/hooks';
 import type { DetailsResult, LogFiltersDto, LogInit, LogOptionsDto, LogRepo, LogUiSettings, RefreshEvent, RowData, RowsResult, SignatureInfo } from '../../shared/logProtocol';
@@ -56,19 +57,24 @@ class LogStore {
   }
 
   get root() {
-    return this.init.root;
+    return this.repos[0]?.root ?? this.init.root;
   }
 
   async start() {
     on('refresh', async (d: RefreshEvent) => {
+      if (this.modelGen !== undefined && d.gen < this.modelGen) return;
+      this.clearDetails();
       this.refs = d.refs;
       this.head = d.head;
       this.repos = d.repos;
+      this.init.multi = d.repos.length > 1;
       const keep = [...this.selection];
       this.resetRows(d.total, d.done, d.gen);
       if (this.cherryPick) void this.loadCherryPicked(this.cherryPick.branch);
       if (this.myBranches) void this.loadMyBranches();
       await this.ensureRows(0, CHUNK);
+      if (this.modelGen !== d.gen) return;
+      this.loading = false;
       // Keep the selection on the same commits when they are still loaded.
       this.reselect(keep);
     });
@@ -89,10 +95,10 @@ class LogStore {
     this.loading = false;
     if (this.init.select) {
       const r = [...this.rows.values()].find(x => x.h.startsWith(this.init.select!));
-      if (r) await this.selectIndex(this.indexOfHash(r.h));
+      if (r) await this.selectIndex(this.indexOfHash(r.k ?? r.h));
     } else if (this.rows.size && this.selection.size === 0) {
       // IntelliJ selects HEAD (or the first row) when the log opens.
-      const headIdx = this.head.hash ? this.indexOfHash(this.head.hash) : -1;
+      const headIdx = this.head.hash ? this.indexOfHash(this.key(this.head.hash, this.root)) : -1;
       await this.selectIndex(headIdx >= 0 ? headIdx : 0, { noScroll: headIdx < 0 });
     }
     this.emit();
@@ -100,11 +106,11 @@ class LogStore {
 
   private reselect(keep: string[]) {
     const indices = keep.map(h => this.indexOfHash(h)).filter(i => i >= 0);
-    this.selection = new Set(indices.map(i => this.rows.get(i)!.h));
+    this.selection = new Set(indices.map(i => this.rows.get(i)!.k ?? this.rows.get(i)!.h));
     if (indices.length) this.lead = indices[0];
     else if (this.rows.size) {
       this.lead = 0;
-      this.selection = new Set([this.rows.get(0)!.h]);
+      this.selection = new Set([this.rows.get(0)!.k ?? this.rows.get(0)!.h]);
     }
     this.emit();
     void this.loadDetails();
@@ -120,8 +126,12 @@ class LogStore {
     this.error = undefined;
   }
 
+  key(hash: string, root: string) {
+    return logKey(hash, this.repos.length > 1 ? root : undefined);
+  }
+
   indexOfHash(hash: string): number {
-    for (const [i, r] of this.rows) if (r.h === hash) return i;
+    for (const [i, r] of this.rows) if ((r.k ?? r.h) === hash) return i;
     return -1;
   }
 
@@ -158,17 +168,33 @@ class LogStore {
     }
   }
 
+  async toggleFragment(anchor: string) {
+    const overrides = new Set(this.options.linearOverrides);
+    if (!overrides.delete(anchor)) overrides.add(anchor);
+    const gen = this.filterRequest + 1;
+    await this.setFilters(this.filters, { ...this.options, linearOverrides: [...overrides] });
+    if (gen !== this.filterRequest) return;
+    const result = await call<{ index: number; hash: string } | null>('find', { hash: anchor });
+    if (result && gen === this.filterRequest) await this.selectIndex(result.index, { hash: result.hash });
+  }
+
+  private filterRequest = 0;
+
   async setFilters(filters: LogFiltersDto, options: LogOptionsDto = this.options) {
+    const request = ++this.filterRequest;
     this.filters = filters;
     this.options = options;
     this.loading = true;
+    this.clearDetails();
     this.resetRows(0, false);
     this.emit();
     const res = await call<{ total: number; done: boolean; title: string; gen: number }>('setFilters', { filters, options });
+    if (request !== this.filterRequest || (this.modelGen !== undefined && res.gen < this.modelGen)) return;
     this.title = res.title;
     this.resetRows(res.total, res.done, res.gen);
     if (this.cherryPick && !(filters.branches.length === 1 && filters.branches[0] === this.cherryPick.branch)) this.cherryPick = undefined;
     await this.ensureRows(0, CHUNK);
+    if (request !== this.filterRequest || this.modelGen !== res.gen) return;
     this.loading = false;
     const keep = [...this.selection];
     this.reselect(keep);
@@ -185,7 +211,7 @@ class LogStore {
         void this.ensureRows(Math.max(0, this.lead - CHUNK), this.lead + CHUNK);
       });
     }
-    if ('columns' in patch && this.settings.columns.signature) void this.loadSignatures([...this.rows.values()].map(r => r.h));
+    if ('columns' in patch && this.settings.columns.signature) void this.loadSignatures([...this.rows.values()].map(r => r.k ?? r.h));
     this.emit();
   }
 
@@ -229,59 +255,62 @@ class LogStore {
     return r.r !== undefined ? this.repos[r.r] : undefined;
   }
 
-  /** Root used for actions on a commit. */
-  rootOf(hash: string): string {
-    for (const r of this.rows.values()) if (r.h === hash) return this.repoOf(r)?.root ?? this.root;
-    return this.root;
-  }
-
   async selectIndex(i: number, opts: { hash?: string; shift?: boolean; toggle?: boolean; noScroll?: boolean } = {}) {
     if (i < 0) return;
+    const gen = this.generation;
     if (!this.rows.has(i)) await this.ensureRows(i - CHUNK / 2, i + CHUNK / 2);
     const row = this.rows.get(i);
     // The filter may have changed while the host was locating this commit.
-    if (!row || (opts.hash && row.h !== opts.hash)) return;
+    if (gen !== this.generation || !row || (opts.hash && (row.k ?? row.h) !== opts.hash)) return;
     if (opts.shift && this.anchor >= 0) {
       const sel = new Set<string>();
       await this.ensureRows(Math.min(this.anchor, i), Math.max(this.anchor, i) + 1);
+      if (gen !== this.generation) return;
       for (let j = Math.min(this.anchor, i); j <= Math.max(this.anchor, i); j++) {
         const r = this.rows.get(j);
-        if (r) sel.add(r.h);
+        if (r) sel.add(r.k ?? r.h);
       }
       this.selection = sel;
     } else if (opts.toggle) {
       const sel = new Set(this.selection);
-      if (sel.has(row.h)) sel.delete(row.h);
-      else sel.add(row.h);
+      if (sel.has(row.k ?? row.h)) sel.delete(row.k ?? row.h);
+      else sel.add(row.k ?? row.h);
       this.selection = sel;
       this.anchor = i;
     } else {
-      this.selection = new Set([row.h]);
+      this.selection = new Set([row.k ?? row.h]);
       this.anchor = i;
     }
     this.lead = i;
     if (!opts.noScroll) this.scrollTo = i;
-    this.emit();
     this.scheduleDetails();
+    this.emit();
   }
 
   private detailsTimer: number | undefined;
   private detailsGen = 0;
 
-  scheduleDetails() {
+  private clearDetails() {
     clearTimeout(this.detailsTimer);
+    this.detailsGen++;
+    this.details = null;
+    this.previewChange = undefined;
+    this.detailsLoading = !!this.selection.size;
+  }
+
+  scheduleDetails() {
+    this.clearDetails();
     this.detailsTimer = window.setTimeout(() => void this.loadDetails(), 80);
   }
 
   async loadDetails() {
+    this.clearDetails();
     const hashes = [...this.selection];
-    const gen = ++this.detailsGen;
+    const gen = this.detailsGen;
     if (!hashes.length) {
-      this.details = null;
       this.emit();
       return;
     }
-    this.detailsLoading = true;
     this.emit();
     try {
       const d = await call<DetailsResult>('details', { hashes, toParents: this.showChangesToParents });
@@ -299,7 +328,7 @@ class LogStore {
 
   selectedRows(): RowData[] {
     const out: RowData[] = [];
-    for (const [, r] of [...this.rows].sort((a, b) => a[0] - b[0])) if (this.selection.has(r.h)) out.push(r);
+    for (const [, r] of [...this.rows].sort((a, b) => a[0] - b[0])) if (this.selection.has(r.k ?? r.h)) out.push(r);
     return out;
   }
 

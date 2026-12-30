@@ -22,6 +22,8 @@ export interface LogOptionsDto {
   firstParent: boolean;
   noMerges?: boolean;
   collapseLinear?: boolean;
+  /** Fragment heads whose folded state differs from the global setting. */
+  linearOverrides?: string[];
 }
 
 /** View options shared by all log tabs (IntelliJ VcsLogUiProperties). */
@@ -139,6 +141,8 @@ export interface LogInit {
 
 /** One table row, short keys to keep messages small. */
 export interface RowData {
+  /** Repository-scoped selection and graph key. Absent in single-root logs. */
+  k?: string;
   h: string;
   p: string[];
   s: string;

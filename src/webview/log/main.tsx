@@ -25,7 +25,7 @@ function GoTo({ onClose }: { onClose: () => void }) {
     const q = value.trim();
     if (!q) return;
     const local = store.refs.find(r => r.name === q)?.hash ?? q;
-    const i = store.indexOfHash(local);
+    const i = store.init.multi ? -1 : store.indexOfHash(local);
     if (i >= 0) {
       await store.selectIndex(i);
       onClose();

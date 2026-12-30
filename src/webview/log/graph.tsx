@@ -1,6 +1,7 @@
 import { graphColor } from '../../git/graph';
 import type { GraphEdge, GraphRow } from '../../shared/types';
 import { t } from '../lib/l10n';
+import { store } from './store';
 import { theme } from '../lib/rpc';
 
 export const LANE = 14;
@@ -60,6 +61,17 @@ export function GraphCell({ row, width, head, onJump }: { row: GraphRow; width: 
             stroke-linecap="round"
           />
         );
+        if (!e.arrow && e.fragment) {
+          const anchor = e.fragment;
+          return (
+            <g key={i} class="graph-fold" onMouseDown={ev => ev.stopPropagation()} onDblClick={ev => ev.stopPropagation()}
+              onClick={ev => { ev.stopPropagation(); void store.toggleFragment(anchor); }}>
+              <title>{e.dashed ? t('Expand Linear Branch') : t('Collapse Linear Branch')}</title>
+              <line x1={x(e.fromLane)} y1={y(e.fromY)} x2={x(e.toLane)} y2={y(e.toY)} stroke="transparent" stroke-width={9} />
+              {line}
+            </g>
+          );
+        }
         if (!e.arrow) return <g key={i}>{line}</g>;
         return (
           <g

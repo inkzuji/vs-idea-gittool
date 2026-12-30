@@ -29,7 +29,7 @@ export function registerCompare(ctx: Ctx, openTab: (repo: Repository, state: Par
   ctx.command('ideagittool.compareWithRevision', async (arg?: any) => {
     const f = await fileFromArg(ctx, arg);
     if (!f) return;
-    const out = await f.repo.execText(['log', '--follow', '--name-only', '--format=%x01%H%x00%s%x00%an%x00%at', '-n', '500', 'HEAD', '--', f.path], { quiet: true });
+    const out = await f.repo.execText(['--literal-pathspecs', 'log', '--follow', '--name-only', '--format=%x01%H%x00%s%x00%an%x00%at', '-n', '500', 'HEAD', '--', f.path], { quiet: true });
     const items = out
       .split('\x01')
       .filter(Boolean)

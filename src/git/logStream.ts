@@ -59,7 +59,7 @@ export class LogStream {
     private readonly root: string,
     args: string[],
   ) {
-    const full = ['-c', 'core.quotepath=false', '-c', 'log.showSignature=false', 'log', `--format=${LOG_FORMAT}`, '--decorate=full', ...args];
+    const full = ['-c', 'core.quotepath=false', '-c', 'log.showSignature=false', '--literal-pathspecs', 'log', `--format=${LOG_FORMAT}`, '--decorate=full', ...args];
     log(`[${root}] git ${full.slice(4).join(' ')}`);
     this.child = spawn(getGitPath(), full, { cwd: root, env: { ...process.env, GIT_TERMINAL_PROMPT: '0', LC_ALL: 'C' }, windowsHide: true });
     this.child.stdout!.setEncoding('utf8');

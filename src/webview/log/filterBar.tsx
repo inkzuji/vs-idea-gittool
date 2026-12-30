@@ -56,16 +56,28 @@ function SearchField() {
   const s = useStore();
   const [text, setText] = useState(s.filters.text);
   const timer = useRef<number>();
-  useEffect(() => setText(s.filters.text), [s.filters.text]);
+  useEffect(() => {
+    clearTimeout(timer.current);
+    setText(s.filters.text);
+    return () => clearTimeout(timer.current);
+  }, [s.filters.text]);
   const apply = (v: string) => {
     clearTimeout(timer.current);
+    if (v.trim()) remember('text', [v]);
     if (v !== store.filters.text) setFilter({ text: v });
   };
   return (
     <div class="search-field" data-tip={t('Filter by Commit Message or Hashes')}>
-      <Icon name="general/search" />
+      <button class="inline-toggle" data-tip={t('Search History')} onClick={e => {
+        const history = recent('text');
+        showMenu(history.length ? [
+          ...history.map(([value]) => ({ label: value, action: () => { setText(value); apply(value); } })),
+          { separator: true }, { label: t('Clear History'), action: () => persist('recent:text', []) },
+        ] : [{ label: t('No recent searches'), disabled: true }], anchorBelow(e.currentTarget));
+      }}><Icon name="general/search" /></button>
       <input
         id="text-filter"
+        onBlur={() => apply(text)}
         placeholder={t('Text or hash')}
         value={text}
         spellcheck={false}
@@ -248,7 +260,8 @@ export function FilterBar({ onGoTo }: { onGoTo: () => void }) {
   const f = s.filters;
   const graphRef = useRef<HTMLSpanElement>(null);
   const history = s.init.mode === 'history';
-  const selectedNotInHead = s.selectedRows().some(r => !r.b);
+  const rows = s.selectedRows();
+  const selectedNotInHead = rows.some(r => !r.b) && rows.every(r => r.r === rows[0].r);
   return (
     <div class="filter-bar">
       <div class="filters">
@@ -284,7 +297,7 @@ export function FilterBar({ onGoTo }: { onGoTo: () => void }) {
       ) : (
         <>
           <ActionButton icon="general/refresh" tip={t('Refresh')} shortcut="Ctrl+F5" onClick={() => void call('refreshRepo').then(() => store.setFilters(store.filters))} />
-          <ActionButton icon="dvcs/cherryPick" tip={t('Cherry-Pick')} disabled={!selectedNotInHead || s.head.operation !== 'none'} onClick={() => runCommitAction('cherryPick')} />
+          <ActionButton icon="dvcs/cherryPick" tip={t('Cherry-Pick')} disabled={!selectedNotInHead || (s.repoOf(rows[0])?.head ?? s.head).operation !== 'none'} onClick={() => runCommitAction('cherryPick')} />
           <ActionButton icon="general/show" tip={t('View Options')} menu={viewOptionsMenu} />
           <ActionButton icon="general/search" tip={t('Go To Hash/Branch/Tag')} shortcut="Ctrl+F" onClick={onGoTo} />
         </>

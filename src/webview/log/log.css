@@ -546,9 +546,11 @@ body.col-dragging * {
   justify-content: center;
   padding: 0;
 }
+.graph-fold,
 .graph-arrow {
   cursor: pointer;
 }
+.graph-fold:hover line:last-child,
 .graph-arrow:hover path,
 .graph-arrow:hover line {
   stroke-width: 2.4;

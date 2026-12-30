@@ -56,7 +56,7 @@ function SignatureCell({ hash, width }: { hash: string; width: number }) {
 async function jumpTo(hash: string) {
   const i = store.indexOfHash(hash);
   if (i >= 0) return store.selectIndex(i);
-  const r = await call<{ index: number; hash: string } | undefined>('find', hash);
+  const r = await call<{ index: number; hash: string } | undefined>('find', { hash });
   if (r) await store.selectIndex(r.index, { hash: r.hash });
 }
 
@@ -110,7 +110,7 @@ export function LogTable() {
   for (let i = first; i < last; i++) visible.push({ i, r: s.rows.get(i) });
 
   useEffect(() => {
-    if (settings.columns.signature) void s.loadSignatures(visible.map(v => v.r?.h).filter((h): h is string => !!h));
+    if (settings.columns.signature) void s.loadSignatures(visible.map(v => v.r?.k ?? v.r?.h).filter((h): h is string => !!h));
   }, [first, last, s.rows.size, s.generation, settings.columns.signature]);
 
   const lanes = useMemo(() => Math.max(1, ...visible.map(v => v.r?.g.width ?? 1)), [first, last, s.rows.size, s.generation]);
@@ -179,7 +179,7 @@ export function LogTable() {
       e.preventDefault();
       void (async () => {
         await s.ensureRows(0, s.total);
-        s.selection = new Set([...s.rows.values()].map(r => r.h));
+        s.selection = new Set([...s.rows.values()].map(r => r.k ?? r.h));
         s.emit();
         s.scheduleDetails();
       })();
@@ -236,14 +236,14 @@ export function LogTable() {
         <div style={{ height: `${Math.max(s.total, 0) * ROW_H + 8}px`, position: 'relative' }}>
           {visible.map(({ i, r }) => {
             if (!r) return <div key={`p${i}`} class="log-row" style={{ top: `${i * ROW_H + 2}px` }} />;
-            const labels = refLabels(r.refs, { compact: settings.compactRefs, showTagNames: settings.showTagNames, currentBranch });
+            const labels = refLabels(r.refs, { compact: settings.compactRefs, showTagNames: settings.showTagNames, currentBranch: s.repoOf(r)?.head.branch ?? currentBranch });
             const merge = r.p.length > 1;
-            const picked = !!s.cherryPick?.nonPicked && !s.cherryPick.nonPicked.has(r.h);
+            const picked = !!s.cherryPick?.nonPicked && !s.cherryPick.nonPicked.has(r.k ?? r.h);
             const dim = merge || picked;
             const bold = (settings.highlightMyCommits && isMine(r)) || (settings.highlightMergeCommits && merge);
             const cls = [
               'log-row',
-              s.selection.has(r.h) ? 'selected' : '',
+              s.selection.has(r.k ?? r.h) ? 'selected' : '',
               highlightBranch && r.b ? 'current-branch' : '',
               dim && (picked || !(settings.highlightMergeCommits && merge)) ? 'dim' : '',
               bold ? 'bold' : '',
@@ -253,11 +253,11 @@ export function LogTable() {
             const repo = s.repoOf(r);
             return (
               <div
-                key={r.h}
+                key={r.k ?? r.h}
                 class={cls}
                 style={{ top: `${i * ROW_H + 2}px` }}
                 onMouseDown={e => {
-                  if (e.button === 2 && s.selection.has(r.h)) return;
+                  if (e.button === 2 && s.selection.has(r.k ?? r.h)) return;
                   void s.selectIndex(i, { shift: e.shiftKey, toggle: e.ctrlKey || e.metaKey, noScroll: true });
                   onRowMouseDown(e as MouseEvent);
                 }}
@@ -311,7 +311,7 @@ export function LogTable() {
                         </div>
                       );
                     case 'signature':
-                      return <SignatureCell key={col} hash={r.h} width={cw.signature} />;
+                      return <SignatureCell key={col} hash={r.k ?? r.h} width={cw.signature} />;
                   }
                 })}
               </div>
@@ -349,19 +349,7 @@ export async function goToRelative(dir: 'parent' | 'child') {
   const s = store;
   const row = s.rows.get(s.lead);
   if (!row) return;
-  if (dir === 'parent') {
-    const p = row.p[0];
-    if (!p) return;
-    let i = s.indexOfHash(p);
-    for (let n = 0; i < 0 && n < 20 && !s.done; n++) {
-      await s.ensureRows(s.lead, s.lead + 400 * (n + 1));
-      i = s.indexOfHash(p);
-    }
-    if (i >= 0) await s.selectIndex(i);
-  } else {
-    for (let i = s.lead - 1; i >= 0; i--) {
-      const r = s.rows.get(i);
-      if (r?.p.includes(row.h)) return s.selectIndex(i);
-    }
-  }
+  const key = row.k ?? row.h;
+  const result = await call<{ hash: string; index: number } | null>('relatives', { key, direction: dir });
+  if (result && s.selection.has(key)) await s.selectIndex(result.index, { hash: result.hash });
 }

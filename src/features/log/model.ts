@@ -1,3 +1,4 @@
+import { logHash, logKey, logRoot } from '../../shared/logIdentity';
 import { GraphLayout, Segment } from '../../git/graph';
 import { LogStream } from '../../git/logStream';
 import { Repository } from '../../git/repository';
@@ -68,7 +69,7 @@ export class LogModel {
   error: string | undefined;
   private stream: CommitSource | undefined;
   private layout = new GraphLayout();
-  /** Row index per hash; -2 for commits hidden by Collapse Linear Branches. */
+  /** Row index per repository and hash; -2 for commits hidden by Collapse Linear Branches. */
   private index = new Map<string, number>();
   private loading: Promise<void> | undefined;
   private generationValue = 0;
@@ -78,9 +79,18 @@ export class LogModel {
   private headReach = new Set<string>();
   private heads = new Set<string>();
   private collapseLinear = false;
-  private childCount = new Map<string, number>();
-  private onlyChild = new Map<string, string>();
-  private linear = new Set<string>();
+
+  /** Each linear fragment: its newest commit -> all of its commits, newest first. */
+  private fragments = new Map<string, string[]>();
+  private fragmentOf = new Map<string, string>();
+  /** Fragments whose folded state differs from the global option. */
+  private overrides = new Set<string>();
+  /** The newest commit of a linear run that may continue in the next page. */
+  /** Commits and child links seen so far, used to recognise linear fragments across pages. */
+  private seen: Commit[] = [];
+  private children = new Map<string, string[]>();
+  /** Linear commits whose parent has not been read yet; they may still turn out to be inside a fragment. */
+  private deferred: string[] = [];
   hiddenCount = 0;
 
   constructor(private repos: Repository[]) {}
@@ -102,57 +112,74 @@ export class LogModel {
     this.repos = repos;
   }
 
+  key(hash: string, root: string) {
+    return logKey(hash, this.repos.length > 1 ? root : undefined);
+  }
+
+  private keyCommit(c: Commit): Commit {
+    if (this.repos.length === 1) return c;
+    return { ...c, hash: this.key(c.hash, c.root), parents: c.parents.map(p => this.key(p, c.root)) };
+  }
+
   /** Restarts loading with new filters. Resolves after the first page is loaded. */
   async reset(filters: LogFilters, options: LogOptions, me?: string[]): Promise<void> {
     this.stream?.dispose();
-    this.generationValue++;
+    const gen = ++this.generationValue;
+    this.stream = undefined;
+    this.loading = undefined;
     this.rows = [];
     this.index.clear();
     this.done = false;
     this.error = undefined;
     this.layout = new GraphLayout();
     this.pendingLinear = undefined;
-    this.childCount = new Map();
-    this.onlyChild = new Map();
-    this.linear = new Set();
+    this.fragments.clear();
+    this.fragmentOf.clear();
+    this.overrides = new Set(options.linearOverrides);
+    this.seen = [];
+    this.children = new Map();
+    this.deferred = [];
     this.hiddenCount = 0;
-    this.headReach = new Set(this.repos.map(r => r.info.headHash).filter((h): h is string => !!h));
+    this.headReach = new Set(this.repos.flatMap(r => r.info.headHash ? [this.key(r.info.headHash, r.root)] : []));
     this.heads = new Set(this.headReach);
     this.graphMode = filters.follow || filters.lines ? 'linear' : isStructureBroken(filters) ? 'none' : 'full';
     this.collapseLinear = !!options.collapseLinear && this.graphMode === 'full';
     const resolved: LogFilters = { ...filters, users: filters.users.flatMap(u => (u === 'me' ? (me ?? []) : [u])) };
     const primary = this.repos[0]?.root ?? '';
-    const sources: CommitSource[] = [];
-    let hashHit: Commit | undefined;
-    for (const repo of this.repos) {
-      if (repo.info.empty) continue;
+    const plans = this.repos.flatMap(repo => {
+      if (repo.info.empty) return [];
       const f = this.repos.length > 1 ? filtersForRepo(resolved, repo, primary) : resolved;
-      if (!f) continue;
-      // A hash in the text filter shows that commit (IntelliJ: "Text or hash").
-      if (!hashHit && f.text && HASH_RE.test(f.text.trim())) {
-        const r = await repo.exec(['rev-parse', '-q', '--verify', `${f.text.trim()}^{commit}`], { allowFailure: true, quiet: true });
-        if (r.exitCode === 0) {
-          const s = new LogStream(repo.root, ['-1', r.stdout.trim(), '--']);
-          hashHit = (await s.next(1)).commits[0];
-          s.dispose();
-        }
+      return f ? [{ repo, filters: f }] : [];
+    });
+    // Do not publish streams or hash hits from an older filter request.
+    const hits: Commit[] = [];
+    for (const { repo, filters: f } of plans) {
+      if (!f.text || !HASH_RE.test(f.text.trim())) continue;
+      const r = await repo.exec(['rev-parse', '-q', '--verify', `${f.text.trim()}^{commit}`], { allowFailure: true, quiet: true });
+      if (gen !== this.generationValue) return;
+      if (r.exitCode !== 0) continue;
+      const hit = new LogStream(repo.root, ['-1', r.stdout.trim(), '--']);
+      try {
+        const { commits } = await hit.next(1);
+        if (gen !== this.generationValue) return;
+        hits.push(...commits);
+      } finally {
+        hit.dispose();
       }
-      sources.push(new LogStream(repo.root, logArgs(f, options)));
     }
-    if (!sources.length) {
+    if (!plans.length) {
       this.done = true;
-      if (hashHit) this.append([hashHit]);
       return;
     }
+    const sources = plans.map(({ repo, filters }) => new LogStream(repo.root, logArgs(filters, options)));
     this.stream = sources.length === 1 ? sources[0] : new MergedStream(sources);
-    this.loading = undefined;
-    if (hashHit) this.append([hashHit]);
+    if (hits.length) this.append(hits);
     await this.ensure(PAGE);
   }
 
   /** Makes sure at least `count` rows are loaded (or the log ended). */
   async ensure(count: number): Promise<void> {
-    while (this.rows.length < count && !this.done) {
+    while (this.rows.length < count && !this.done && this.stream) {
       if (!this.loading) {
         const gen = this.generationValue;
         this.loading = (async () => {
@@ -179,9 +206,25 @@ export class LogModel {
     }
   }
 
-  private append(commits: Commit[]) {
-    for (let k = 0; k < commits.length; k++) {
-      const c = commits[k];
+  /**
+   * Adds a page to the layout. Linear fragments are recognised first, because whether a commit is the
+   * middle of one depends on the commits that follow it. A linear commit whose parent is not read yet
+   * is deferred: it is laid out with the next page, once it is known whether it is the visible end of
+   * its fragment or part of its hidden middle, so it is never shown and then hidden again.
+   */
+  private append(page: Commit[]) {
+    const commits = this.repos.length > 1 ? page.map(c => this.keyCommit(c)) : page;
+    // The commits an earlier page could not classify yet. This page decides what they are.
+    const waiting = this.waiting();
+    const hidden = this.graphMode === 'full' ? this.linearFragments(commits) : new Set<string>();
+    const deferred = new Set(this.graphMode === 'full' ? this.deferred : []);
+    const commitOf = new Map(this.seen.map(c => [c.hash, c]));
+    for (const hash of waiting) {
+      const c = commitOf.get(hash)!;
+      if (hidden.has(hash)) this.hide(c);
+      else this.push(c, this.graphMode === 'none' ? [] : c.parents);
+    }
+    for (const c of commits) {
       if (this.index.has(c.hash)) continue;
       if (this.graphMode === 'linear') {
         // Each commit links to the next one in the list: layout is done one commit late.
@@ -190,53 +233,104 @@ export class LogModel {
         this.index.set(c.hash, -1);
         continue;
       }
-      if (this.collapseLinear && this.shouldHide(c, commits, k)) {
+      if (hidden.has(c.hash)) {
         this.hide(c);
         continue;
       }
+      if (deferred.has(c.hash)) continue;
       this.push(c, this.graphMode === 'none' ? [] : c.parents);
     }
   }
 
-  private isLinear(c: Commit, children: number) {
-    return c.parents.length === 1 && children === 1 && c.refs.length === 0 && !this.heads.has(c.hash);
+  /**
+   * Collapse Linear Branches (IntelliJ): a linear fragment is a run of commits with one parent and one
+   * child each. Its first and last commit stay visible and are joined by a dotted edge; the commits
+   * between them are hidden. Children come before parents, so a fragment is complete once its last
+   * commit is seen. A commit with a reference, a second parent or a second child ends the fragment.
+   *
+   * A fragment is folded when the global option and the fragment's own override agree that it is.
+   * Recognition only reads the log; nothing is hidden here. A commit can be inside a fragment only
+   * once its parent is known, so the last commits of a page stay deferred until the next page
+   * arrives, and are classified together with it. Returns the commits to hide.
+   */
+  private linearFragments(commits: Commit[]): Set<string> {
+    for (const c of commits) for (const p of c.parents) this.children.set(p, [...(this.children.get(p) ?? []), c.hash]);
+    this.seen.push(...commits);
+    const byHash = new Map(this.seen.map(c => [c.hash, c]));
+    /** Newest first, like the log. */
+    const kids = (hash: string) => this.children.get(hash) ?? [];
+    /** Carries no reference and does not branch: it can be the end of a linear fragment. */
+    const plain = (hash: string) => {
+      const c = byHash.get(hash);
+      return !!c && c.parents.length === 1 && c.refs.length === 0 && !this.heads.has(hash);
+    };
+    /** A linear member: plain, and the only child of its parent as far as the log knows. */
+    const linear = (hash: string) => plain(hash) && kids(hash).length === 1;
+
+    const hidden = new Set<string>();
+    const pending = [...this.deferred, ...commits.map(c => c.hash)];
+    this.deferred = [];
+    for (const hash of pending) {
+      if (!linear(hash)) continue;
+      const c = byHash.get(hash)!;
+      const parent = c.parents[0];
+      if (!byHash.has(parent)) {
+        // The parent has not been read yet: decide once the next page arrives.
+        this.deferred.push(hash);
+        continue;
+      }
+      // The middle of a fragment: a linear commit whose linear parent has it as its only child, and
+      // which continues a fragment from above. A child that carries a reference or branches is the
+      // visible end above it, so this commit is the visible newest end of its own fragment.
+      const child = kids(hash)[0];
+      if (!linear(parent) || kids(parent)[0] !== hash || !plain(child)) continue;
+      const head = this.fragmentOf.get(child) ?? child;
+      this.fragmentOf.set(hash, head);
+      this.fragmentOf.set(parent, head);
+      const members = this.fragments.get(head) ?? [head];
+      if (!members.includes(parent)) members.push(parent);
+      this.fragments.set(head, members);
+      if (this.collapseLinear !== this.overrides.has(head)) hidden.add(hash);
+    }
+    return hidden;
   }
 
   /**
-   * Collapse Linear Branches: a commit is hidden when it, its only child and its parent all lie on a
-   * linear fragment (one parent, one child, no references). The first and the last commit of the
-   * fragment stay visible and are joined by a dotted edge. Children always come before parents in
-   * the log, so the number of children is known; the parent is looked up in the current page.
+   * The deferred commits of earlier pages that are still waiting, in log order. They are laid out
+   * before the next page, once `linearFragments` has classified them.
    */
-  private shouldHide(c: Commit, page: Commit[], k: number): boolean {
-    const children = this.childCount.get(c.hash) ?? 0;
-    const linear = this.isLinear(c, children);
-    if (linear) this.linear.add(c.hash);
-    if (!linear) return false;
-    const child = this.onlyChild.get(c.hash);
-    if (!child || !this.linear.has(child)) return false;
-    const p = c.parents[0];
-    let parentChildren = (this.childCount.get(p) ?? 0) + 1;
-    for (let m = k + 1; m < page.length; m++) {
-      const x = page[m];
-      if (x.hash === p) return this.isLinear(x, parentChildren);
-      if (x.parents.includes(p)) parentChildren++;
-    }
-    return false;
+  private waiting(): string[] {
+    return this.deferred;
   }
 
-  private countChildren(c: Commit) {
-    for (const p of c.parents) {
-      this.childCount.set(p, (this.childCount.get(p) ?? 0) + 1);
-      this.onlyChild.set(p, c.hash);
-    }
+  /** The complete, foldable linear fragment that `key` belongs to. */
+  fragment(key: string): string | undefined {
+    const head = this.fragmentOf.get(key);
+    return head && this.fragments.has(head) ? head : undefined;
+  }
+
+  /** The linear fragment an edge lies on, when both ends belong to it. */
+  segmentFragment(id: number): string | undefined {
+    const edge = this.segments[id];
+    if (!edge) return undefined;
+    const head = this.fragmentOf.get(edge.from);
+    return head && this.fragmentOf.get(edge.to) === head ? head : undefined;
+  }
+
+  /** Children of a commit, newest first, whether or not they are visible rows. */
+  childrenOf(key: string): string[] {
+    return this.children.get(key) ?? [];
+  }
+
+  /** Reachability from HEAD carries through hidden commits, so the branch highlight stays continuous. */
+  private reach(c: Commit) {
     if (this.headReach.has(c.hash)) for (const p of c.parents) this.headReach.add(p);
   }
 
   private hide(c: Commit) {
     this.index.set(c.hash, -2);
     this.hiddenCount++;
-    this.countChildren(c);
+    this.reach(c);
     this.layout.collapse(c.hash, c.parents[0]);
   }
 
@@ -250,9 +344,9 @@ export class LogModel {
   private push(c: Commit, parents: string[]) {
     this.index.set(c.hash, this.rows.length);
     const inHead = this.headReach.has(c.hash);
-    if (this.collapseLinear && !this.linear.has(c.hash) && this.isLinear(c, this.childCount.get(c.hash) ?? 0)) this.linear.add(c.hash);
-    this.countChildren(c);
-    this.rows.push({ commit: c, graph: this.layout.add(c.hash, parents), inHead });
+    this.reach(c);
+    const commit = logRoot(c.hash) ? { ...c, hash: logHash(c.hash), parents: c.parents.map(logHash) } : c;
+    this.rows.push({ commit, graph: this.layout.add(c.hash, parents), inHead });
   }
 
   indexOf(hash: string): number {
@@ -262,7 +356,9 @@ export class LogModel {
 
   /** True when the commit was loaded but hidden by Collapse Linear Branches. */
   isHidden(hash: string): boolean {
-    for (const [h, i] of this.index) if (i === -2 && (h === hash || (hash.length < 40 && h.startsWith(hash)))) return true;
+    if (this.index.get(hash) === -2) return true;
+    if (logHash(hash).length >= 40) return false;
+    for (const [h, i] of this.index) if (i === -2 && logRoot(hash) === logRoot(h) && h.startsWith(logHash(hash))) return true;
     return false;
   }
 
@@ -271,24 +367,30 @@ export class LogModel {
     return this.rows[this.indexOf(hash)]?.commit.root;
   }
 
-  /** Finds a commit by full or abbreviated hash among loaded rows, loading more pages if needed. */
-  async find(hash: string, maxRows = 50000): Promise<number> {
-    const match = () => {
-      const exact = this.indexOf(hash);
+  /** Resolve through the host stream even when the target is outside the Webview cache. */
+  async find(key: string, maxRows = Infinity, cancelled: () => boolean = () => false): Promise<number> {
+    const gen = this.generationValue;
+    const hash = logHash(key);
+    const root = logRoot(key);
+    let scanned = 0;
+    while (gen === this.generationValue && !cancelled()) {
+      const exact = this.indexOf(key);
       if (exact >= 0) return exact;
-      if (hash.length < 40) return this.rows.findIndex(r => r.commit.hash.startsWith(hash));
-      return -1;
-    };
-    let i = match();
-    while (i < 0 && !this.done && this.rows.length < maxRows) {
-      await this.ensure(this.rows.length + PAGE * 4);
-      i = match();
+      if (hash.length < 40) {
+        for (; scanned < this.rows.length; scanned++) {
+          const c = this.rows[scanned].commit;
+          if ((!root || c.root === root) && c.hash.startsWith(hash)) return scanned;
+        }
+      }
+      if (this.done || !this.stream || this.rows.length >= maxRows || this.index.get(key) === -2) break;
+      await this.ensure(Math.min(maxRows, this.rows.length + PAGE * 4));
     }
-    return i;
+    return -1;
   }
 
   dispose() {
     this.generationValue++;
     this.stream?.dispose();
+    this.stream = undefined;
   }
 }

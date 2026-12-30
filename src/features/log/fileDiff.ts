@@ -45,7 +45,7 @@ async function lineCount(repo: Repository, rev: string, path: string): Promise<n
 export async function fileDiff(repo: Repository, change: Change, left: string, right: string, context: number): Promise<FileDiffResult> {
   const l = left || EMPTY_TREE;
   const paths = change.oldPath ? [change.oldPath, change.path] : [change.path];
-  const out = await repo.execText(['diff', '--no-color', '--no-ext-diff', '-M', `-U${context}`, l, right, '--', ...paths], { quiet: true, allowFailure: true });
+  const out = await repo.execText(['--literal-pathspecs', 'diff', '--no-color', '--no-ext-diff', '-M', `-U${context}`, l, right, '--', ...paths], { quiet: true, allowFailure: true });
   const { binary, hunks } = parseUnifiedDiff(out);
   const total = hunks.reduce((n, h) => n + h.lines.length, 0);
   const [oldTotal, newTotal] = await Promise.all([

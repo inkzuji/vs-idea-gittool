@@ -228,9 +228,10 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
   const navigate = (n: Node) => {
     const hash = n.key === 'head' ? store.head.hash : n.data?.ref?.hash;
     if (!hash) return;
-    const i = store.indexOfHash(hash);
+    const root = n.data?.ref?.root ?? store.root;
+    const i = store.indexOfHash(store.key(hash, root));
     if (i >= 0) void store.selectIndex(i);
-    else void call<{ index: number; hash: string } | undefined>('find', { hash }).then(r => r && store.selectIndex(r.index, { hash: r.hash }));
+    else void call<{ index: number; hash: string } | undefined>('find', { hash, root }).then(r => r && store.selectIndex(r.index, { hash: r.hash }));
   };
 
   const byRepository = store.init.multi && settings.branchesGroupByRepository;

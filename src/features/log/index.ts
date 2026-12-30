@@ -131,7 +131,7 @@ class LogTabs {
       return;
     }
     const main = await this.showMain(repo);
-    if (main && !(await main.tab.select(hash))) {
+    if (main && !(await main.tab.select(hash, repo.root))) {
       void vscode.window.showWarningMessage(translate('Commit {0} not found in the log', hash.slice(0, 8)));
     }
   }

@@ -6,9 +6,12 @@ import { t } from '../lib/l10n';
 import { call, send } from '../lib/rpc';
 import { store } from './store';
 import { goToRelative } from './table';
+import { changeRevisions, hashesForRoot } from './changeSelection';
 
 export function runCommitAction(id: string, arg?: string) {
-  const hashes = store.selectedRows().map(r => r.h);
+  const rows = store.selectedRows();
+  if (id !== 'copy' && rows.some(row => row.r !== rows[0].r)) return;
+  const hashes = rows.map(r => r.k ?? r.h);
   if (!hashes.length) return;
   send('commitAction', { id, hashes, arg });
 }
@@ -19,10 +22,12 @@ const short = (h: string) => h.slice(0, 8);
 export async function commitMenu(anchor: Anchor) {
   const rows = store.selectedRows();
   if (!rows.length) return;
-  const hashes = rows.map(r => r.h);
+  const hashes = rows.map(r => r.k ?? r.h);
   const info = await call<ContextInfo>('contextInfo', hashes);
+  if (hashes.some(key => !store.selection.has(key)) || hashes.length !== store.selection.size) return;
   const one = rows.length === 1;
-  const current = store.currentBranch;
+  const head = store.repoOf(rows[0])?.head ?? store.head;
+  const current = head.branch;
   const editable = info.inHead && info.operation === 'none';
   const noMergesEditable = editable && !info.hasMerges;
   const a = (id: string, arg?: string) => () => runCommitAction(id, arg);
@@ -51,7 +56,7 @@ export async function commitMenu(anchor: Anchor) {
     { label: t('Compare Versions'), icon: 'vcs/diff', disabled: rows.length !== 2, action: a('compareVersions') },
     { label: t('Compare with Local'), disabled: !one, action: a('compareWithLocal') },
     { separator: true },
-    { label: t('Reset Current Branch to Here…'), icon: 'vcs/revert', disabled: !one || store.head.detached && !store.head.hash, action: a('reset') },
+    { label: t('Reset Current Branch to Here…'), icon: 'vcs/revert', disabled: !one || head.detached && !head.hash, action: a('reset') },
     { label: rows.length > 1 ? t('Revert Commits') : t('Revert Commit'), disabled: info.operation !== 'none', action: a('revert') },
     { label: t('Undo Commit…'), disabled: !editable || !noMergesEditable, action: a('undo') },
     { separator: true },
@@ -61,7 +66,7 @@ export async function commitMenu(anchor: Anchor) {
     { label: rows.length > 1 ? t('Drop Commits') : t('Drop Commit'), disabled: !noMergesEditable, action: a('drop') },
     { label: t('Squash Commits…'), disabled: rows.length < 2 || !noMergesEditable, action: a('squash') },
     { label: t('Interactively Rebase from Here…'), disabled: !one || !noMergesEditable, action: a('interactiveRebase') },
-    { label: t('Push All up to Here…'), disabled: !one || !info.inHead || store.head.detached, action: a('pushUpTo') },
+    { label: t('Push All up to Here…'), disabled: !one || !info.inHead || head.detached, action: a('pushUpTo') },
     { label: t('Add Commits to Remote Branch…'), disabled: !info.hasRemoteBranches || info.hasMerges || !!info.mixedRoots || info.operation !== 'none', action: a('addToRemote') },
     { separator: true },
     ...branchGroups,
@@ -74,6 +79,9 @@ export async function commitMenu(anchor: Anchor) {
   if (info.webUrl) {
     const host = /github/.test(info.webUrl) ? 'GitHub' : /gitlab/.test(info.webUrl) ? 'GitLab' : /bitbucket/.test(info.webUrl) ? 'Bitbucket' : 'Browser';
     entries.push({ separator: true }, { label: host === 'Browser' ? t('Open in Browser') : t('Open on {0}', host), icon: host === 'GitHub' ? 'vcs/github' : 'toolwindows/web', action: () => send('openUrl', info.webUrl) });
+  }
+  if (info.mixedRoots) {
+    for (const entry of entries.slice(1)) if (!entry.separator) entry.disabled = true;
   }
   showMenu(store.init.mode === 'history' ? historyMenu(info, rows.length) : entries, anchor);
 }
@@ -196,20 +204,27 @@ export function refActions(r: MergedRef, current: string | undefined): MenuEntry
 
 export function changeAction(id: string, changes: Change[]) {
   const d = store.details;
-  if (!d || !changes.length) return;
-  send('changeAction', { id, changes, left: d.left, right: d.right, hashes: store.selectedRows().map(r => r.h) });
+  if (!d || store.detailsLoading) return;
+  const revs = changeRevisions(d, changes);
+  if (!revs) return;
+  const hashes = hashesForRoot(store.selectedRows(), store.repos, store.root, changes[0].root);
+  if (!hashes.length) return;
+  send('changeAction', { id, changes, ...revs, hashes });
 }
 
 /** Vcs.Log.ChangesBrowser.Popup */
 export async function changesMenu(anchor: Anchor, changes: Change[]) {
-  const none = changes.length === 0;
+  const details = store.details;
+  if (!details || store.detailsLoading) return;
+  const none = !changeRevisions(details, changes);
   const c = (id: string) => () => changeAction(id, changes);
   const single = store.selection.size === 1;
   const merge = single && (store.selectedRows()[0]?.p.length ?? 0) > 1;
   // In-memory editing (GitSingleCommitEditingAction): one commit of the current branch, no merges, no operation in progress.
-  const info = single ? await call<ContextInfo>('contextInfo', store.selectedRows().map(r => r.h)) : undefined;
+  const info = single ? await call<ContextInfo>('contextInfo', store.selectedRows().map(r => r.k ?? r.h)) : undefined;
   const editable = !!info && info.inHead && !info.hasMerges && info.operation === 'none' && !none;
-  const all = changes.length >= (store.details?.changes.length ?? 0);
+  if (details !== store.details) return;
+  const all = changes.length >= details.changes.length;
   showMenu(
     [
       { label: t('Show Diff'), icon: 'vcs/diff', shortcut: 'Ctrl+D', disabled: none, action: c('diff') },
@@ -224,7 +239,7 @@ export async function changesMenu(anchor: Anchor, changes: Change[]) {
       { label: t('Extract Selected Changes to Separate Commit…'), disabled: !editable || all, action: c('extractSelected') },
       { label: t('Create Patch…'), icon: 'vcs/patch', disabled: none, action: c('createPatch') },
       { label: t('Get'), icon: 'general/download', disabled: none, action: c('get') },
-      { label: t('History Up to Here'), icon: 'general/history', disabled: changes.length !== 1, action: c('historyUpToHere') },
+      { label: t('History Up to Here'), icon: 'general/history', disabled: none || changes.length !== 1, action: c('historyUpToHere') },
       { separator: true },
       { label: t('Copy Path'), icon: 'general/copy', disabled: none, action: c('copyPath') },
       { label: t('Copy Absolute Path'), disabled: none, action: c('copyAbsolutePath') },
@@ -342,8 +357,8 @@ export function graphOptionsMenu(): MenuEntry[] {
     { label: t('First Parent'), checked: o.firstParent, action: () => void store.setFilters(store.filters, { ...o, firstParent: !o.firstParent }) },
     { label: t('No Merges'), checked: !!o.noMerges, action: () => void store.setFilters(store.filters, { ...o, noMerges: !o.noMerges }) },
     { separator: true, label: t('Branch Actions') },
-    { label: t('Collapse Linear Branches'), icon: 'general/collapseAll', disabled: !!o.collapseLinear || structureBroken(), action: () => void store.setFilters(store.filters, { ...o, collapseLinear: true }) },
-    { label: t('Expand Linear Branches'), icon: 'general/expandAll', disabled: !o.collapseLinear, action: () => void store.setFilters(store.filters, { ...o, collapseLinear: false }) },
+    { label: t('Collapse Linear Branches'), icon: 'general/collapseAll', disabled: (!!o.collapseLinear && !o.linearOverrides?.length) || structureBroken(), action: () => void store.setFilters(store.filters, { ...o, collapseLinear: true, linearOverrides: undefined }) },
+    { label: t('Expand Linear Branches'), icon: 'general/expandAll', disabled: !o.collapseLinear && !o.linearOverrides?.length, action: () => void store.setFilters(store.filters, { ...o, collapseLinear: false, linearOverrides: undefined }) },
   ];
 }
 

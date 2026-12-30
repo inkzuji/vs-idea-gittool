@@ -157,4 +157,6 @@ export interface GraphEdge {
   arrow?: 'down' | 'up';
   /** Hash of the commit at the other end of a long edge stub (click to jump). */
   jump?: string;
+  /** First commit of a foldable linear fragment in this repository. */
+  fragment?: string;
 }
