@@ -112,6 +112,11 @@
           "default": true,
           "description": "%config.fileStatusColors.description%"
         },
+        "ideagittool.commit.stagingArea": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.stagingArea.description%"
+        },
         "ideagittool.commit.gpgSign": {
           "type": "boolean",
           "default": false,
@@ -209,15 +214,48 @@
           "default": 4,
           "description": "%config.merge.contextLines.description%"
         },
+        "ideagittool.commit.checks.reformat": {
+          "type": "boolean",
+          "default": false,
+          "restricted": true,
+          "description": "%config.commit.checks.reformat.description%"
+        },
+        "ideagittool.commit.checks.optimizeImports": {
+          "type": "boolean",
+          "default": false,
+          "restricted": true,
+          "description": "%config.commit.checks.optimizeImports.description%"
+        },
+        "ideagittool.commit.checks.analyze": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.checks.analyze.description%"
+        },
+        "ideagittool.commit.checks.todo": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.checks.todo.description%"
+        },
+        "ideagittool.commit.checks.runTask": {
+          "type": "boolean",
+          "default": false,
+          "restricted": true,
+          "description": "%config.commit.checks.runTask.description%"
+        },
+        "ideagittool.commit.checks.afterCommit": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.checks.afterCommit.description%"
+        },
         "ideagittool.localHistory.enabled": {
           "type": "boolean",
           "default": true,
           "description": "%config.localHistory.enabled.description%"
         },
         "ideagittool.localHistory.retentionDays": {
-          "type": "number",
+          "type": "integer",
           "default": 5,
-          "minimum": 1,
+          "minimum": 0,
           "description": "%config.localHistory.retentionDays.description%"
         },
         "ideagittool.log.showInEditor": {
@@ -312,6 +350,11 @@
           "default": "merge",
           "description": "%config.updateMethod.description%"
         },
+        "ideagittool.update.showInfo": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.update.showInfo.description%"
+        },
         "ideagittool.update.showDialog": {
           "type": "boolean",
           "default": true,
@@ -329,6 +372,27 @@
             "%config.update.saveChangesPolicy.enumDescriptions.1%"
           ],
           "description": "%config.update.saveChangesPolicy.description%"
+        },
+        "ideagittool.protectedBranches": {
+          "type": "string",
+          "default": "main;master",
+          "scope": "resource",
+          "description": "%config.protectedBranches.description%"
+        },
+        "ideagittool.push.showDialogForCommitAndPush": {
+          "type": "string",
+          "enum": [
+            "always",
+            "protected",
+            "never"
+          ],
+          "enumDescriptions": [
+            "%config.push.showDialogForCommitAndPush.enumDescriptions.0%",
+            "%config.push.showDialogForCommitAndPush.enumDescriptions.1%",
+            "%config.push.showDialogForCommitAndPush.enumDescriptions.2%"
+          ],
+          "default": "always",
+          "description": "%config.push.showDialogForCommitAndPush.description%"
         },
         "ideagittool.push.tags": {
           "type": "string",
@@ -354,6 +418,18 @@
           ],
           "default": "",
           "description": "%config.push.autoUpdateOnRejected.description%"
+        },
+        "ideagittool.fetch.autoFetch": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.fetch.autoFetch.description%"
+        },
+        "ideagittool.fetch.intervalMinutes": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1440,
+          "default": 20,
+          "description": "%config.fetch.intervalMinutes.description%"
         },
         "ideagittool.fetch.prune": {
           "type": "boolean",
@@ -712,6 +788,11 @@
       {
         "command": "ideagittool.updateProject",
         "title": "%command.updateProject.title%",
+        "category": "IdeaGitTool"
+      },
+      {
+        "command": "ideagittool.updateInfo",
+        "title": "%command.updateInfo.title%",
         "category": "IdeaGitTool"
       },
       {

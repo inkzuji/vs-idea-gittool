@@ -206,5 +206,21 @@
   "color.fileStatus.unknown.description": "未进行版本控制的文件 (FILESTATUS_UNKNOWN)",
   "color.fileStatus.ignored.description": "已忽略的文件 (FILESTATUS_IDEA_FILESTATUS_IGNORED)",
   "color.fileStatus.conflict.description": "存在合并冲突的文件 (FILESTATUS_MERGED_WITH_CONFLICTS)",
-  "color.inlineBlame.foreground.description": "光标所在行后内联 Git Blame 的文本颜色。"
+  "color.inlineBlame.foreground.description": "光标所在行后内联 Git Blame 的文本颜色。",
+  "command.updateInfo.title": "更新信息",
+  "config.commit.stagingArea.description": "启用暂存区。切换模式时保留现有的更改列表。",
+  "config.commit.checks.reformat.description": "提交前格式化并保存所选文件。部分提交和暂存提交时跳过。",
+  "config.commit.checks.optimizeImports.description": "提交前使用文件内的文本编辑整理所选文件的导入。部分提交和暂存提交时跳过。",
+  "config.commit.checks.analyze.description": "检查所选文件中 VS Code 当前报告的错误。诊断覆盖整个文件，部分提交和暂存提交时也是如此。",
+  "config.commit.checks.todo.description": "对照 HEAD 检查所选文件中新增的 TODO 注释。部分提交和暂存提交时检查工作区文件。",
+  "config.commit.checks.runTask.description": "提示选择一个现有的前台 VS Code 任务。任务可能修改整个工作区，部分提交和暂存提交时跳过。",
+  "config.commit.checks.afterCommit.description": "提交成功后运行诊断、TODO 检查和所选任务。提交并推送始终在提交前运行全部检查。",
+  "config.update.showInfo.description": "更新项目后打开更新信息，以查看每个仓库的结果。",
+  "config.protectedBranches.description": "阻止强制推送和改写已发布的提交。分支名称或正则表达式用分号分隔。模式匹配不含远程前缀的完整分支名，例如 main;release/.*。",
+  "config.push.showDialogForCommitAndPush.description": "提交并推送时显示推送对话框。缺少上游时始终需要确认。",
+  "config.push.showDialogForCommitAndPush.enumDescriptions.0": "始终显示推送对话框",
+  "config.push.showDialogForCommitAndPush.enumDescriptions.1": "仅对受保护分支显示",
+  "config.push.showDialogForCommitAndPush.enumDescriptions.2": "跳过推送对话框",
+  "config.fetch.autoFetch.description": "在后台从所有远程获取。",
+  "config.fetch.intervalMinutes.description": "自动获取的时间间隔（分钟）。"
 }

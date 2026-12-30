@@ -1,5 +1,46 @@
 # Changelog
 
+## Unreleased
+
+### Commit
+
+- Select changes to commit by chunk or by line in a modified text file ("Select Changes to Commit…"). Unselected changes and already staged content are kept. Chunks of one file can go to different changelists.
+- Optional staging area (`ideagittool.commit.stagingArea`, off by default): stage and unstage files and chunks, commit exactly the staged files that are checked, and compare HEAD, staged and local versions side by side with the staged version editable. Changelists are kept when switching back.
+- Optional commit checks before committing: reformat code, optimize imports, analyze code, check new TODOs and run a VS Code task. All off by default; partial and staged commits are never rewritten. Commit and Push always checks before committing.
+- "Save to Shelf" keeps the local changes when shelving.
+- Amending an earlier commit offers the commits of the repository the selected files belong to and refuses an invalid target before anything is written.
+- Cherry-picking selected files asks which changelist to put them in.
+
+### Branches, push and update
+
+- Protected branches (`ideagittool.protectedBranches`): no force push to them and no rewriting commits already published to them.
+- A rejected push only updates the current branch when that branch is pushed to its own upstream.
+- "Update Force-Pushed Branch" replays only the commits made after the old upstream.
+- Interactive rebase refuses reordering and non-adjacent squashes when the history contains merge commits instead of silently ignoring them, and folds adjacent commits into the right one.
+- Branch operations on several repositories check every repository first, report the result per repository and offer to undo the ones that succeeded when another one fails. "Branches have diverged" is shown when the repositories are not on the same branch.
+- Optional automatic fetch in the background (`ideagittool.fetch.autoFetch`, off by default).
+- Update Info shows the result of each repository after an update, with the commits of the selected one.
+- Checkout Tag or Revision asks which repository to use instead of taking the first one.
+
+### Git Log
+
+- Fold or expand a single linear branch by clicking it; "Go to Parent / Child Commit" offers a choice when there are several and works beyond the loaded rows.
+- Search history for the text filter.
+- Locating a commit in a long history can be cancelled and is no longer limited to a number of rows.
+- A repository and its clone keep separate rows for the same commit; file actions use the versions of their own repository and refuse a selection that mixes repositories.
+- Toolbar actions apply to the selected files only, like the context menu. A stale selection is cleared when the commit changes.
+- "Show Only Affected Changes" works with several repositories.
+
+### Fixes
+
+- Reverting, getting and cherry-picking selected files no longer match sibling files whose names look like a pattern (for example `[id].ts` matching `i.ts`).
+- An untracked folder no longer brings ignored files into a commit, a patch, a shelf or an AI commit message.
+- Conflicts that cannot be merged as text are applied only when the dialog is confirmed, not before.
+- A shelved changelist stays after an unshelve with conflicts until the conflicts are resolved.
+- Local History no longer reverts a file when it could not be saved, keeps the last days with changes rather than calendar days, and lists files whose content was not stored.
+- Resetting to the remote branch reports when the tracking branch could not be set.
+- Branch deletion messages use the correct singular and plural forms.
+
 ## 0.5.6
 
 - Keep the current Git Log filters and selection without showing a warning when a branch or commit falls outside the filtered results.
