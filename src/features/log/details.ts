@@ -1,6 +1,6 @@
-import { splitNul } from '../../git/exec';
+import { parseNameStatus as parseChanges } from '../../git/nameStatus';
 import { Repository } from '../../git/repository';
-import { Change, ChangeStatus, CommitDetails } from '../../shared/types';
+import { Change, CommitDetails } from '../../shared/types';
 import { parseLogRecord, LOG_FORMAT } from '../../git/logStream';
 
 export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
@@ -23,21 +23,7 @@ export async function loadDetails(repo: Repository, hashes: string[]): Promise<C
 
 /** Parses `--name-status -z` output. */
 export function parseNameStatus(root: string, out: string): Change[] {
-  const parts = splitNul(out);
-  const changes: Change[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    const st = parts[i];
-    const letter = st[0] as ChangeStatus;
-    if (letter === 'R' || letter === 'C') {
-      const oldPath = parts[++i];
-      const path = parts[++i];
-      changes.push({ root, path, oldPath, status: letter });
-    } else {
-      const path = parts[++i];
-      changes.push({ root, path, status: (letter === 'U' ? 'M' : letter) as ChangeStatus });
-    }
-  }
-  return changes;
+  return parseChanges(root, out).map(c => c.status === 'U' ? { ...c, status: 'M' } : c);
 }
 
 /**

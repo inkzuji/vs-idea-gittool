@@ -1,6 +1,6 @@
-import { splitNul } from '../../git/exec';
+import { parseNameStatus } from '../../git/nameStatus';
 import { Repository } from '../../git/repository';
-import { Change, ChangeStatus } from '../../shared/types';
+import { Change } from '../../shared/types';
 
 /** Files changed by each commit (against its first parent), tagged with the commit hash. */
 export async function commitChanges(repo: Repository, hashes: string[]): Promise<(Change & { hash: string })[]> {
@@ -22,21 +22,4 @@ export async function diffChanges(repo: Repository, from: string, to?: string): 
   return parseNameStatus(repo.root, await repo.execText(args, { quiet: true }));
 }
 
-export function parseNameStatus(root: string, text: string): Change[] {
-  const parts = splitNul(text);
-  const out: Change[] = [];
-  for (let i = 0; i < parts.length; i++) {
-    const st = parts[i];
-    const letter = st[0] as ChangeStatus;
-    if (letter === 'R' || letter === 'C') {
-      const oldPath = parts[++i];
-      const path = parts[++i];
-      out.push({ root, path, oldPath, status: letter });
-    } else {
-      const path = parts[++i];
-      if (path === undefined) break;
-      out.push({ root, path, status: (['M', 'A', 'D', 'T', 'U'].includes(letter) ? letter : 'M') as ChangeStatus });
-    }
-  }
-  return out;
-}
+export { parseNameStatus };
