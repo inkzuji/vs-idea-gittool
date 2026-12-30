@@ -4,13 +4,14 @@ import { shortcutKey, isMac } from '../lib/keys';
 import { anchorAt, MenuEntry, showMenu } from '../lib/menu';
 import { t } from '../lib/l10n';
 import { call, persist, persisted, send } from '../lib/rpc';
-import { changeKey, CommitRepoInfo, CommitViewState } from '../../shared/commitProtocol';
+import { changeKey, CommitRepoInfo, CommitViewState, rowKey } from '../../shared/commitProtocol';
 import { Change } from '../../shared/types';
 import { allGroupKeys, countText, filesOfNodes, groupFiles, makeCheckState, NodeData } from './changesTree';
 import { CommitPanel } from './commitPanel';
 import { diffPreviewKey } from './diffPreview';
 
-const keysOf = (changes: Change[]) => changes.map(changeKey);
+/** Inclusion keys: the file key, or the changelist-specific key of a split file's row. */
+const keysOf = (changes: Change[]) => changes.map(rowKey);
 
 export function operationText(r: CommitRepoInfo, multi: boolean): string {
   const where = (text: string) => (multi ? t('{0} in {1}', text, r.name) : text);
@@ -55,7 +56,16 @@ export function CommitTab({ state, visible }: { state: CommitViewState; visible:
 
   const { settings, repos } = state;
   const multiRepo = repos.length > 1;
+  const staging = settings.stagingArea;
   const groupOpts = { groupByDirectory: settings.groupByDirectory, groupByRepository: settings.groupByRepository, repos };
+  /** Rows of split files (`file key \0 list id`): show how many changes of the file they commit. */
+  const splitHint = (c: Change & { inclusionKey?: string }) => {
+    if (!c.inclusionKey) return undefined;
+    const sel = state.chunkSelections?.[c.inclusionKey];
+    const n = sel?.selected.filter(r => r.length).length ?? 0;
+    return n ? t('{0} of {1} changes', n, sel!.selected.length) : undefined;
+  };
+  const fileOpts = { ...groupOpts, checkable: true, hint: splitHint, fileKey: rowKey };
 
   const nodes = useMemo(() => {
     const out: TreeNode<NodeData>[] = [];
@@ -77,21 +87,56 @@ export function CommitTab({ state, visible }: { state: CommitViewState; visible:
         data: { kind: 'conflicts' },
       });
     }
-    const showLists = state.changelists.length > 1 || state.changelists.some(l => l.changes.length) || true;
-    if (showLists) {
-      for (const l of state.changelists) {
+    if (staging) {
+      // Staging area mode: the index (Staged) and the work tree (Unstaged) are the two groups. Changelists are kept
+      // (switching back restores them) but not shown.
+      const stagedKeys = new Set(state.staged.map(c => changeKey(c)));
+      if (state.staged.length) {
         out.push({
-          key: `cl:${l.id}`,
-          label: l.name,
-          text: l.name,
-          bold: l.isDefault && state.changelists.length > 1,
-          hint: countText(l.changes.length),
+          key: 'staged',
+          label: t('Staged'),
+          text: t('Staged'),
+          hint: countText(state.staged.length),
           checkable: true,
-          tip: l.comment || undefined,
-          children: groupFiles(l.changes, `cl:${l.id}/`, { ...groupOpts, checkable: true }),
-          data: { kind: 'changelist', id: l.id },
+          children: groupFiles(state.staged, 'staged/', fileOpts),
+          data: { kind: 'staged' },
         });
       }
+      const unstaged = state.changelists.flatMap(l => l.changes).filter(c => !stagedKeys.has(changeKey(c)));
+      const group: TreeNode<NodeData> = {
+        key: 'unstaged',
+        label: t('Unstaged'),
+        text: t('Unstaged'),
+        hint: countText(unstaged.length + state.unversioned.length),
+        checkable: true,
+        children: groupFiles([...unstaged, ...state.unversioned], 'unstaged/', fileOpts),
+        data: { kind: 'changelist', id: 'unstaged' },
+      };
+      out.push(group);
+      if (state.ignored.length) {
+        out.push({
+          key: 'ignored',
+          label: t('Ignored Files'),
+          text: t('Ignored Files'),
+          hint: countText(state.ignored.length),
+          children: groupFiles(state.ignored, 'ignored/', { ...groupOpts, checkable: false }),
+          data: { kind: 'ignored' },
+        });
+      }
+      return out;
+    }
+    for (const l of state.changelists) {
+      out.push({
+        key: `cl:${l.id}`,
+        label: l.name,
+        text: l.name,
+        bold: l.isDefault && state.changelists.length > 1,
+        hint: countText(l.changes.length),
+        checkable: true,
+        tip: l.comment || undefined,
+        children: groupFiles(l.changes, `cl:${l.id}/`, fileOpts),
+        data: { kind: 'changelist', id: l.id },
+      });
     }
     if (state.unversioned.length) {
       out.push({
@@ -142,7 +187,7 @@ export function CommitTab({ state, visible }: { state: CommitViewState; visible:
     }
   }, [nodes]);
 
-  const checkState = useMemo(() => makeCheckState(included), [included, nodes]);
+  const checkState = useMemo(() => makeCheckState(included, rowKey), [included, nodes]);
 
   const allNodes = useMemo(() => {
     const m = new Map<string, TreeNode<NodeData>>();
@@ -162,6 +207,7 @@ export function CommitTab({ state, visible }: { state: CommitViewState; visible:
     const f = selectedFiles()[0];
     return f ? state.changelists.find(l => l.files.includes(changeKey(f))) : undefined;
   };
+  const inStagedGroup = () => selectedNodes().some(n => n.data?.kind === 'staged' || n.key.startsWith('staged/'));
 
   const onCheck = (n: TreeNode<NodeData>, value: boolean) => {
     const keys = keysOf(filesOfNodes([n]));
@@ -218,6 +264,33 @@ export function CommitTab({ state, visible }: { state: CommitViewState; visible:
         { label: t('Merge…'), icon: 'vcs/merge', disabled: conflicts.length !== 1, action: () => send('mergeConflict', { key: changeKey(conflicts[0]) }) },
         { label: t('Accept Theirs'), action: () => send('acceptTheirs', { keys: keysOf(conflicts) }) },
         { label: t('Accept Yours'), action: () => send('acceptYours', { keys: keysOf(conflicts) }) },
+        { separator: true },
+      );
+    }
+    // Chunks: a modified text file can be committed (or staged) change by change.
+    const chunkable = files.length === 1 && single?.status === 'M' && !single.oldPath ? single : undefined;
+    if (staging) {
+      const stagedKeys = new Set(state.staged.map(changeKey));
+      const stagedHere = files.filter(f => stagedKeys.has(changeKey(f))).map(changeKey);
+      const unstagedHere = files.filter(f => !stagedKeys.has(changeKey(f)) && f.status !== '!').map(changeKey);
+      entries.push(
+        { label: t('Stage'), disabled: !unstagedHere.length, action: () => send('stageFiles', { keys: unstagedHere }) },
+        { label: t('Unstage'), disabled: !stagedHere.length, action: () => send('unstageFiles', { keys: stagedHere }) },
+        { label: t('Compare HEAD, Staged and Local Versions'), disabled: !chunkable, action: () => send('compareVersions', { key: changeKey(chunkable!) }) },
+        { separator: true },
+      );
+    } else if (chunkable) {
+      // A split row (its changelist-specific key) edits the chunk selection; the file row opens the editor.
+      const split = (single as Change & { inclusionKey?: string }).inclusionKey;
+      entries.push(
+        {
+          label: t('Select Changes to Commit…'),
+          icon: 'vcs/diff',
+          action: () => send('chunkDialog', { key: changeKey(chunkable) }),
+        },
+        ...(split
+          ? [{ label: t('Whole File'), action: () => send('setChunkSelection', { key: changeKey(chunkable), listId: split.slice(split.lastIndexOf('\0') + 1), selection: undefined }) }]
+          : []),
         { separator: true },
       );
     }
@@ -344,6 +417,9 @@ export function CommitTab({ state, visible }: { state: CommitViewState; visible:
     ...(multiRepo ? [{ label: t('Repository'), checked: settings.groupByRepository, action: () => send('setSettings', { groupByRepository: !settings.groupByRepository }) }] : []),
     { separator: true, label: t('Show') },
     { label: t('Ignored Files'), icon: settings.showIgnored ? undefined : 'actions/toggleVisibility', checked: settings.showIgnored, action: () => send('setSettings', { showIgnored: !settings.showIgnored }) },
+    { separator: true },
+    // IntelliJ: Settings → Version Control → Git → "Enable staging area". Changelists are kept and come back.
+    { label: t('Enable Staging Area'), checked: staging, action: () => send('setSettings', { stagingArea: !staging }) },
   ];
 
   const changelistMenu = (): MenuEntry[] => {
@@ -447,11 +523,20 @@ export function CommitTab({ state, visible }: { state: CommitViewState; visible:
           onKeyDown={onKeyDown}
           draggable
           onDrop={(target, keys) => {
+            if (staging) {
+              // Drag onto "Staged" stages, onto "Unstaged" unstages (IntelliJ: drag between the two groups).
+              const kind = target.data?.kind === 'staged' || target.key.startsWith('staged/') ? 'staged' : target.data?.kind === 'changelist' ? 'unstaged' : undefined;
+              if (!kind) return;
+              const files = filesOfNodes(keys.map(k => allNodes.get(k)).filter((n): n is TreeNode<NodeData> => !!n)).filter(f => f.status !== '!');
+              const fk = files.map(changeKey);
+              if (fk.length) send(kind === 'staged' ? 'stageFiles' : 'unstageFiles', { keys: fk });
+              return;
+            }
             const listNode = target.data?.kind === 'changelist' ? target : undefined;
             const id = listNode ? (listNode.data as { id: string }).id : state.changelists.find(l => target.data?.kind === 'file' && l.files.includes(changeKey(target.data.change)))?.id;
             if (!id) return;
             const files = filesOfNodes(keys.map(k => allNodes.get(k)).filter((n): n is TreeNode<NodeData> => !!n)).filter(f => f.status !== '?');
-            if (files.length) send('moveToChangelist', { keys: keysOf(files), listId: id });
+            if (files.length) send('moveToChangelist', { keys: files.map(changeKey), listId: id });
           }}
           emptyText={
             <>

@@ -1,0 +1,83 @@
+/* "Select Changes to Commit" dialog: the changes of one file with per-change / per-line check boxes. */
+.chunk-body {
+  flex: 1;
+  min-height: 0;
+  overflow: auto;
+  font-family: 'JetBrains Mono', var(--vscode-editor-font-family), Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 20px;
+}
+.chunk-group {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  padding: 4px 8px;
+  background: var(--bg);
+  color: var(--fg-secondary);
+  font-family: inherit;
+  font-size: 12px;
+  border-bottom: 1px solid var(--separator);
+}
+.chunk {
+  margin: 6px 8px;
+  border: 1px solid var(--separator);
+  border-radius: 6px;
+  overflow: hidden;
+}
+.chunk.is-staged {
+  border-color: var(--fg-info);
+}
+.chunk-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  background: var(--bg-row-hover);
+  font-family: var(--font-family, inherit);
+}
+.chunk-head .btn {
+  height: 22px;
+  min-width: 0;
+  padding: 0 12px;
+  font-size: 12px;
+}
+.chunk-list {
+  margin-left: auto;
+  width: 180px;
+  height: 24px;
+  font-size: 12px;
+}
+.chunk-check {
+  margin: 0;
+  flex: none;
+}
+.chunk-row {
+  display: grid;
+  grid-template-columns: auto 1fr 1fr;
+  align-items: center;
+  gap: 0 8px;
+  padding: 0 8px;
+  min-height: 20px;
+}
+.chunk-row:has(.chunk-check:only-child) {
+  grid-template-columns: auto 1fr 1fr;
+}
+.chunk-line {
+  white-space: pre-wrap;
+  word-break: break-all;
+  min-width: 0;
+}
+.chunk-line.del {
+  background: color-mix(in srgb, var(--diff-deleted) 14%, transparent);
+  color: var(--diff-deleted);
+}
+.chunk-line.ins {
+  background: color-mix(in srgb, var(--diff-added) 14%, transparent);
+  color: var(--diff-added);
+}
+.chunk-gutter {
+  display: inline-block;
+  width: 12px;
+  user-select: none;
+  opacity: 0.8;
+}

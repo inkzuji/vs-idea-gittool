@@ -50,6 +50,8 @@ export interface LhFile {
   /** Path relative to the workspace folder, shown in the tree. */
   rel: string;
   status: 'M' | 'A' | 'D';
+  /** The change is listed but a snapshot is missing (file too large), so it cannot be diffed or reverted. */
+  unavailable?: boolean;
 }
 
 /** Diff with the local version ("local directory") or with the next revision. */

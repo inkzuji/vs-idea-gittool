@@ -173,9 +173,9 @@ function FilesView({ files, onOpen }: { files: LhFile[]; onOpen: (f: LhFile) => 
           ({
             key: `f:${f.abs}`,
             label: f.path.slice(f.path.lastIndexOf('/') + 1),
-            text: f.path,
+            text: f.unavailable ? `${f.path} (${t('File content is not available')})` : f.path,
             prefix: <FileIcon path={f.path} />,
-            labelClass: `st-${f.status}`,
+            labelClass: f.unavailable ? 'st-unavailable' : `st-${f.status}`,
             data: f,
           }) as TreeNode,
         '',
@@ -202,7 +202,7 @@ function FilesView({ files, onOpen }: { files: LhFile[]; onOpen: (f: LhFile) => 
         onExpandedChange={setExpanded}
         selection={selection}
         onSelectionChange={setSelection}
-        onOpen={n => n.data && !n.children && onOpen({ path: n.data.abs, rel: n.data.path, status: n.data.status })}
+        onOpen={n => n.data && !n.children && onOpen({ path: n.data.abs, rel: n.data.path, status: n.data.status, unavailable: n.data.unavailable })}
       />
     </div>
   );

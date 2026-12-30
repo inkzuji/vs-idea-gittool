@@ -1,0 +1,39 @@
+{
+  "configuration": {
+    "properties": {
+      "ideagittool.commit.checks.reformat": {
+        "type": "boolean",
+        "default": false,
+        "restricted": true,
+        "description": "Format and save selected files before committing. Skipped for partial and staged commits."
+      },
+      "ideagittool.commit.checks.optimizeImports": {
+        "type": "boolean",
+        "default": false,
+        "restricted": true,
+        "description": "Organize imports in selected files using file-local text edits before committing. Skipped for partial and staged commits."
+      },
+      "ideagittool.commit.checks.analyze": {
+        "type": "boolean",
+        "default": false,
+        "description": "Check selected files for errors currently reported by VS Code. Diagnostics cover entire files, including for partial and staged commits."
+      },
+      "ideagittool.commit.checks.todo": {
+        "type": "boolean",
+        "default": false,
+        "description": "Check selected files for new TODO comments compared with HEAD. Partial and staged commits check the working files."
+      },
+      "ideagittool.commit.checks.runTask": {
+        "type": "boolean",
+        "default": false,
+        "restricted": true,
+        "description": "Prompt for an existing foreground VS Code task. Tasks can modify the entire workspace and are skipped for partial and staged commits."
+      },
+      "ideagittool.commit.checks.afterCommit": {
+        "type": "boolean",
+        "default": false,
+        "description": "Run diagnostics, TODO checks and the selected task after a successful commit. Commit and Push always runs all checks before committing."
+      }
+    }
+  }
+}

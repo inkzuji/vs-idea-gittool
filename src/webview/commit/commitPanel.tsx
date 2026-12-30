@@ -5,7 +5,7 @@ import { formatHint, shortcutKey } from '../lib/keys';
 import { t } from '../lib/l10n';
 import { anchorBelow, MenuEntry, showMenu, showPopup } from '../lib/menu';
 import { boot, call, on, persist, persisted, send } from '../lib/rpc';
-import { CommitOptionsState, CommitViewState } from '../../shared/commitProtocol';
+import { changeKey, CommitOptionsState, CommitViewState } from '../../shared/commitProtocol';
 
 interface AmendCandidate {
   hash: string;
@@ -90,7 +90,9 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
       if (!amend) draftBeforeAmend.current = message;
       setAmend(true);
       setAmendTarget(target);
-      const msg = await call<string>('amendMessage', { root: target?.root, hash: target?.hash });
+      // "last commit" is HEAD of the repository the checked files belong to.
+      const root = target?.root ?? rootOfIncluded(state, included);
+      const msg = await call<string>('amendMessage', { root, hash: target?.hash });
       updateMessage(msg);
     } else {
       setAmend(false);
@@ -104,7 +106,7 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
     committing.current = true;
     setBusy(true);
     try {
-      const r = await call<{ ok: boolean; error?: string }>('commit', { message, amend, amendHash: amendTarget?.hash, push, keys: [...included] });
+      const r = await call<{ ok: boolean; error?: string }>('commit', { message, amend, amendHash: amendTarget?.hash, amendRoot: amendTarget?.root, staging: state.settings.stagingArea, push, keys: [...included] });
       if (r.ok) {
         setAmend(false);
         setAmendTarget(undefined);
@@ -128,7 +130,8 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
   };
 
   const chooseAmendTarget = async (anchor: Element) => {
-    const list = await call<AmendCandidate[]>('amendCandidates');
+    // The candidates are those of the repository the checked files belong to, so an amend never targets another repository.
+    const list = await call<AmendCandidate[]>('amendCandidates', { keys: [...included] });
     const entries: MenuEntry[] = list.map((c, i) => ({
       label: c.subject,
       hint: `${c.hash.slice(0, 8)} ${c.author}`,
@@ -225,6 +228,17 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
   );
 }
 
+/** The repository of the first checked file (split rows end with the changelist id). */
+function rootOfIncluded(state: CommitViewState, included: Set<string>) {
+  const all = state.changelists.flatMap(l => l.changes);
+  for (const k of included) {
+    const key = k.slice(0, k.lastIndexOf('\0')) === k ? k : k.slice(0, k.lastIndexOf('\0'));
+    const c = all.find(x => changeKey(x) === key);
+    if (c) return c.root;
+  }
+  return undefined;
+}
+
 function OptionsPopup({ options, close }: { options: CommitOptionsState; close: () => void }) {
   const [o, setO] = useState(options);
   const [defaultAuthor, setDefaultAuthor] = useState('');
@@ -251,6 +265,11 @@ function OptionsPopup({ options, close }: { options: CommitOptionsState; close: 
       </div>
       <Checkbox checked={o.signOff} onChange={v => update({ signOff: v })} label={t('Sign-off commit')} tip={t('Adds the following line at the end of the commit message:\nSigned-off by: {0}', defaultAuthor)} />
       <Checkbox checked={o.extraMoveCommit} onChange={v => update({ extraMoveCommit: v })} label={t('Create extra commit with file movements')} />
+      {/* IntelliJ: the gear menu → "Commit Checks…" of the Before Commit group. */}
+      <div class="section">{t('Before Commit')}</div>
+      <div class="row">
+        <Button onClick={() => (send('configureCommitChecks'), close())}>{t('Commit Checks…')}</Button>
+      </div>
     </div>
   );
 }

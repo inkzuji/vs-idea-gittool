@@ -272,6 +272,11 @@
         "default": true,
         "description": "Color file names in the Explorer and editor tabs by their Git status, like IntelliJ."
       },
+      "ideagittool.commit.stagingArea": {
+        "type": "boolean",
+        "default": false,
+        "description": "Enable staging area. Keep existing changelists when switching modes."
+      },
       "ideagittool.commit.gpgSign": {
         "type": "boolean",
         "default": false,

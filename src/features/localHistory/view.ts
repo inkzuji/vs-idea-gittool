@@ -7,13 +7,14 @@ import { LhDiff, LhDiffMode, LhFile, LhInit, LhItem, LhMode } from '../../shared
 import { diffLines, mapRangeBack, splitLines, unifiedDiff } from '../../shared/lineDiff';
 import { createPatchDialog, PatchEntry } from '../commit/patchDialog';
 import { LocalHistoryRecorder } from './recorder';
+import { blockEdit, RestoreTarget, restoreContent, saveBeforeRestore } from './revert';
 import { FileState, LhEvent, LocalHistoryStore, normPath } from './store';
 
 export const LH_SCHEME = 'ideagittool-lh';
 
-/** URI of a stored revision: the original path with the content hash (or "none") in the query. */
+/** URI of a stored revision: the original path with the content hash ("none" = did not exist, "unknown" = no snapshot) in the query. */
 export function lhUri(p: string, state: FileState): vscode.Uri {
-  return vscode.Uri.file(p).with({ scheme: LH_SCHEME, query: state ?? 'none' });
+  return vscode.Uri.file(p).with({ scheme: LH_SCHEME, query: state === null ? 'none' : state ?? 'unknown' });
 }
 
 export interface LhTarget {
@@ -226,8 +227,15 @@ export class LocalHistoryView {
     for (const p of candidates) {
       const before = this.store.stateBefore(p, item.id);
       const after = mode === 'local' ? this.currentState(p) : this.rightState(p, item, mode);
-      if (before === undefined || before === after) continue;
-      out.push({ path: p, rel: this.rel(p), status: before === null ? 'A' : after === null ? 'D' : 'M' });
+      // A file whose snapshot was never stored (too big) is listed as unavailable instead of vanishing.
+      if (before === undefined) {
+        if (after === undefined || after === null) continue;
+        out.push({ path: p, rel: this.rel(p), status: 'M', unavailable: true });
+        continue;
+      }
+      if (before === after) continue;
+      const unavailable = (before !== null && !this.store.getContent(before)) || (after !== null && after !== undefined && !this.store.getContent(after));
+      out.push({ path: p, rel: this.rel(p), status: before === null ? 'A' : after === null ? 'D' : 'M', unavailable: unavailable || undefined });
     }
     return out;
   }
@@ -260,57 +268,87 @@ export class LocalHistoryView {
 
   // ------------------------------------------------------------------ actions
 
-  /** Revert Selected and Later Changes. */
+  /** Revert Selected and Later Changes: every file to its state before the item. */
   async revert(id: number) {
     const item = this.item(id);
     const scope = this.scope();
-    const states = this.store
-      .pathsChangedSince(item.id, scope)
-      .map(p => ({ path: p, state: this.store.stateBefore(p, item.id) }))
-      .filter(s => s.state !== undefined && s.state !== this.currentState(s.path));
-    if (!states.length) {
+    const targets: RestoreTarget[] = [];
+    for (const p of this.store.pathsChangedSince(item.id, scope)) {
+      const state = this.store.stateBefore(p, item.id);
+      if (state === undefined) continue;
+      const expected = this.currentState(p);
+      if (state === expected) continue;
+      targets.push({ path: p, state, expected });
+    }
+    if (!targets.length) {
       void vscode.window.showInformationMessage(translate('Nothing to revert'));
       return;
     }
-    const dirty = vscode.workspace.textDocuments.filter(d => d.isDirty && states.some(s => s.path === normPath(d.uri.fsPath)));
-    if (dirty.length) {
-      const a = await vscode.window.showWarningMessage(
-        dirty.length === 1
-          ? translate('Cannot revert because {0} has unsaved changes.', path.basename(dirty[0].uri.fsPath))
-          : translate('Cannot revert because {0} files have unsaved changes.', dirty.length),
-        { modal: true, detail: translate('Save or discard the changes first.') },
-        translate('Save and Revert'),
+    // Nothing is written while any snapshot is missing: IntelliJ reports it instead of reverting the rest.
+    const unavailable = targets.filter(t => {
+      try {
+        restoreContent(this.store, t);
+        return false;
+      } catch {
+        return true;
+      }
+    });
+    if (unavailable.length) {
+      void vscode.window.showWarningMessage(
+        unavailable.length === 1
+          ? translate('Cannot revert because the content of {0} was not stored.', path.basename(unavailable[0].path))
+          : translate('Cannot revert because the content of {0} files was not stored.', unavailable.length),
+        { modal: true, detail: translate('Local History keeps snapshots up to a size limit; larger files are listed but cannot be reverted.') },
       );
-      if (!a) return;
-      await Promise.all(dirty.map(d => d.save()));
+      return;
     }
+    if (!(await saveBeforeRestore(targets, p => this.recorder.readState(p)))) return;
     const date = dayFmt.format(new Date(item.ts));
     const label = item.kind === 'label' || item.kind === 'system' ? translate("Revert to '{0}' at {1}", item.title, date) : translate('Revert to {0}', date);
-    await this.recorder.apply(states, label);
+    try {
+      await this.recorder.apply(targets, label);
+    } catch (error) {
+      void vscode.window.showWarningMessage(error instanceof Error ? error.message : String(error));
+      return;
+    }
     void vscode.window.setStatusBarMessage(
-      states.length === 1 ? translate('{0}: {1} file reverted', label, states.length) : translate('{0}: {1} files reverted', label, states.length),
+      targets.length === 1 ? translate('{0}: {1} file reverted', label, targets.length) : translate('{0}: {1} files reverted', label, targets.length),
       5000,
     );
   }
 
-  /** Revert Selection (selection history): puts the selected block of the revision into the document. */
+  /** Revert Selection (selection history): puts the selected block of the revision into the document as one undoable edit. */
   async revertSelection(id: number) {
     const item = this.item(id);
     const p = this.target.path!;
     const [s, e] = this.target.selection!;
-    const text = this.read(this.store.stateBefore(p, item.id), p).text;
-    if (text === undefined) return;
+    const state = this.store.stateBefore(p, item.id);
+    const left = this.read(state, p);
+    if (left.text === undefined) {
+      // The revision either predates the file (nothing to put back) or its snapshot was never stored.
+      void vscode.window.showWarningMessage(
+        left.missing ? translate('{0} does not exist', path.basename(p)) : translate('Cannot revert because the content of {0} was not stored.', path.basename(p)),
+      );
+      return;
+    }
+    const text = left.text;
     const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(p));
-    const cur = splitLines(doc.getText());
-    const lines = splitLines(text);
-    const [a0, a1] = mapRangeBack(diffLines(lines, cur), s, e);
-    const block = lines.slice(a0, a1);
-    const edit = new vscode.WorkspaceEdit();
-    const end = e >= doc.lineCount ? doc.lineAt(doc.lineCount - 1).range.end : new vscode.Position(e, 0);
+    const currentText = doc.getText();
     const eol = doc.eol === vscode.EndOfLine.CRLF ? '\r\n' : '\n';
-    edit.replace(doc.uri, new vscode.Range(new vscode.Position(s, 0), end), block.join(eol) + (e >= doc.lineCount || !block.length ? '' : eol));
-    await vscode.workspace.applyEdit(edit);
-    this.target.selection = [s, s + block.length];
+    const edit = blockEdit(text, currentText, eol, [s, e]);
+    if (!edit) {
+      void vscode.window.showInformationMessage(translate('The selection already matches this revision'));
+      return;
+    }
+    const workspaceEdit = new vscode.WorkspaceEdit();
+    const start = doc.positionAt(edit.from);
+    const end = doc.positionAt(edit.to);
+    workspaceEdit.replace(doc.uri, new vscode.Range(start, end), edit.text);
+    if (!(await vscode.workspace.applyEdit(workspaceEdit))) {
+      void vscode.window.showWarningMessage(translate('Revert failed: {0}', path.basename(p)));
+      return;
+    }
+    this.target.selection = [s, s + splitLines(edit.text).length];
     this.conn.post('changed');
   }
 

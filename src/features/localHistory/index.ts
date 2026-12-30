@@ -28,7 +28,10 @@ export function register(ctx: Ctx) {
     vscode.workspace.registerTextDocumentContentProvider(LH_SCHEME, {
       provideTextDocumentContent(uri) {
         if (uri.query === 'none') return '';
-        return rec.store.getContent(uri.query)?.toString('utf8') ?? '';
+        const bytes = uri.query === 'unknown' ? undefined : rec.store.getContent(uri.query);
+        // A missing snapshot is shown as an error in the diff editor, never as an empty file.
+        if (!bytes) throw new Error(translate('File content is not available'));
+        return bytes.toString('utf8');
       },
     }),
   );
@@ -64,7 +67,10 @@ export function register(ctx: Ctx) {
   ctx.command('ideagittool.localHistory.putLabel', async () => {
     const name = await vscode.window.showInputBox({ title: translate('Put Label'), prompt: translate('Label name:'), ignoreFocusOut: true, validateInput: v => (v.trim() ? undefined : translate('Label name is empty')) });
     if (!name?.trim()) return;
-    rec.putLabel(name.trim());
+    if (!rec.putLabel(name.trim())) {
+      void vscode.window.showInformationMessage(translate('Local History recording is disabled'));
+      return;
+    }
     void vscode.window.setStatusBarMessage(translate('Label {0} created', name.trim()), 4000);
   });
   // For other features: "Before Update", "Before Rebase", … labels recorded around git operations.

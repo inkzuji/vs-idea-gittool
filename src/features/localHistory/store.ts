@@ -1,4 +1,4 @@
-import * as crypto from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 
@@ -24,7 +24,7 @@ export interface LhEvent {
   group: number;
 }
 
-/** State of a file at some point: content hash, null (did not exist) or undefined (same as now / unknown). */
+/** State of a file at some point: content hash, null (did not exist) or undefined (snapshot unavailable). */
 export type FileState = string | null | undefined;
 
 export function normPath(p: string): string {
@@ -86,8 +86,8 @@ export class LocalHistoryStore {
   }
 
   putContent(data: Buffer | Uint8Array | string): string {
-    const buf = typeof data === 'string' ? Buffer.from(data) : Buffer.from(data);
-    const hash = crypto.createHash('sha1').update(buf).digest('hex');
+    const buf = typeof data === 'string' ? Buffer.from(data) : data;
+    const hash = createHash('sha1').update(buf).digest('hex');
     const file = this.contentPath(hash);
     if (!fs.existsSync(file)) {
       fs.mkdirSync(path.dirname(file), { recursive: true });
@@ -97,8 +97,10 @@ export class LocalHistoryStore {
   }
 
   getContent(hash: string): Buffer | undefined {
+    if (!/^[a-f0-9]{40}$/.test(hash)) return undefined;
     try {
-      return fs.readFileSync(this.contentPath(hash));
+      const data = fs.readFileSync(this.contentPath(hash));
+      return createHash('sha1').update(data).digest('hex') === hash ? data : undefined;
     } catch {
       return undefined;
     }
@@ -145,7 +147,12 @@ export class LocalHistoryStore {
   stateBefore(p: string, id: number): FileState {
     for (let i = this.events.length - 1; i >= 0; i--) {
       const e = this.events[i];
-      if (e.id >= id) continue;
+      if (e.id > id) continue;
+      if (e.id === id) {
+        if (e.kind === 'rename' && e.path === p) return null;
+        if (e.path === p || e.oldPath === p) return e.before;
+        continue;
+      }
       if (e.kind === 'rename') {
         if (e.oldPath === p) return null;
         if (e.path === p) return e.after;
@@ -168,6 +175,9 @@ export class LocalHistoryStore {
 
   /** State of `p` right after event `id`. */
   stateAfter(p: string, id: number): FileState {
+    const event = this.events.find(e => e.id === id);
+    if (event?.oldPath === p) return null;
+    if (event?.path === p) return event.after;
     return this.stateBefore(p, id + 1);
   }
 
@@ -184,23 +194,32 @@ export class LocalHistoryStore {
     return [...set].sort();
   }
 
-  /** Removes events older than `days` and content no longer referenced. */
-  purge(days: number, now = Date.now()) {
-    const limit = now - days * 86400_000;
+  /** Idle days and labels do not consume the budget. A weekend with edits counts. */
+  purge(days: number, now = Date.now()): string[] {
+    if (days <= 0) return [];
+    const active = new Set<number>();
+    for (const e of this.events) {
+      if (e.path && e.ts <= now) active.add(new Date(e.ts).setHours(0, 0, 0, 0));
+    }
+    if (active.size <= days) return [];
+    const limit = [...active].sort((a, b) => b - a)[days - 1];
     const keep = this.events.filter(e => e.ts >= limit);
-    if (keep.length === this.events.length) return;
+    fs.writeFileSync(this.eventsFile, keep.map(e => JSON.stringify(e)).join('\n') + '\n');
     this.events = [];
     this.latest.clear();
     keep.forEach(e => this.add(e));
-    fs.writeFileSync(this.eventsFile, keep.map(e => JSON.stringify(e)).join('\n') + (keep.length ? '\n' : ''));
-    const used = new Set<string>();
-    for (const e of keep) {
-      if (e.before) used.add(e.before);
-      if (e.after) used.add(e.after);
-    }
+    const used = new Set(keep.flatMap(e => [e.before, e.after]));
+    const expired: string[] = [];
     for (const d of fs.readdirSync(this.contentDir)) {
       const sub = path.join(this.contentDir, d);
-      for (const f of fs.readdirSync(sub)) if (!used.has(d + f)) fs.rmSync(path.join(sub, f), { force: true });
+      for (const f of fs.readdirSync(sub)) {
+        if (used.has(d + f)) continue;
+        // Detach before asynchronous disposal so a new save can reuse the same hash safely.
+        const file = path.join(this.dir, `expired-${randomUUID()}`);
+        fs.renameSync(path.join(sub, f), file);
+        expired.push(file);
+      }
     }
+    return expired;
   }
 }

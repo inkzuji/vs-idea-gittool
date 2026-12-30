@@ -1,3 +1,4 @@
+import { isUtf8 } from 'node:buffer';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -88,9 +89,9 @@ export class MergeTool {
       const temp: string[] = [];
       const write = (name: string, text: string) => {
         const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ideagittool-merge-'));
-        const f = path.join(dir, `${name} - ${init.fileName}`);
+        const f = path.join(dir, `${name.replace(/[\\/]/g, '_')} - ${init.fileName}`);
         fs.writeFileSync(f, text);
-        temp.push(dir);
+        temp.push(f);
         return vscode.Uri.file(f);
       };
       conn.handleAll({
@@ -133,7 +134,11 @@ export class MergeTool {
       });
       panel.onDidDispose(() => {
         conn.dispose();
-        for (const d of temp) fs.rmSync(d, { recursive: true, force: true });
+        for (const f of temp) {
+          void vscode.workspace.fs.delete(vscode.Uri.file(f), { useTrash: true, recursive: false }).then(
+            () => vscode.workspace.fs.delete(vscode.Uri.file(path.dirname(f)), { useTrash: true, recursive: false }),
+          ).then(undefined, error => void vscode.window.showWarningMessage(String(error)));
+        }
         resolve(outcome ?? (opts.iterative && last ? { ...last, result: 'CANCEL' } : { result: 'CANCEL', lines: [], states: [], contentModified: false }));
       });
     });
@@ -196,5 +201,5 @@ export class MergeTool {
 }
 
 export function isBinary(b: Buffer) {
-  return b.subarray(0, 8000).includes(0);
+  return b.includes(0) || !isUtf8(b);
 }

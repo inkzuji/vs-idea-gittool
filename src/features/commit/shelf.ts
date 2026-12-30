@@ -5,7 +5,7 @@ import { translate } from '../../shared/l10n';
 import { Repository } from '../../git/repository';
 import { ShelfFileInfo, ShelfInfo } from '../../shared/commitProtocol';
 import { Change } from '../../shared/types';
-import { applyPatch, createPatch, deleteFiles, PatchFile, rollbackChanges, splitPatch } from './gitOps';
+import { applyPatch, createPatch, PatchFile, rollbackChanges, splitPatch } from './gitOps';
 
 function requireSection(sections: Map<string, string>, file: string): string {
   const section = sections.get(file);
@@ -28,6 +28,8 @@ interface StoredShelf {
   date: number;
   files: (PatchFile & { applied?: boolean })[];
   deleted?: boolean;
+  /** Unshelving left conflicts: the entry stays active until `markResolved`. */
+  conflicted?: boolean;
 }
 
 /**
@@ -80,13 +82,18 @@ export class Shelf {
       }));
   }
 
+  /** Whether unshelving left conflicts that were not resolved yet (the entry then stays active). */
+  isConflicted(id: string) {
+    return !!this.get(id)?.conflicted;
+  }
+
   get(id: string) {
     return this.items.find(s => s.id === id);
   }
 
   /** Saves changes to the shelf; when `rollback`, reverts them in the work tree (Shelve Changes). */
   async shelve(repo: Repository, changes: Change[], name: string, rollback = true): Promise<StoredShelf> {
-    const { patch, files } = await createPatch(repo, changes);
+    const { patch, files, selected } = await createPatch(repo, changes);
     if (!files.length) throw new Error(translate('The selected changes affect only directories and no files, so they cannot be shelved'));
     checkedSections(patch, files);
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
@@ -96,8 +103,12 @@ export class Shelf {
     this.save();
     if (rollback) {
       await repo.batch(async () => {
-        await rollbackChanges(repo, changes, true);
-        deleteFiles(repo, changes.filter(c => c.status === '?').map(c => c.path));
+        const saved = new Set(files.map(f => f.path));
+        await rollbackChanges(repo, selected, true);
+        for (const c of selected) {
+          if (c.status !== '?' || !saved.has(c.path)) continue;
+          await vscode.workspace.fs.delete(vscode.Uri.file(repo.absPath(c.path)), { useTrash: true, recursive: false });
+        }
       });
     }
     return item;
@@ -106,6 +117,7 @@ export class Shelf {
   /**
    * Applies shelved files to the work tree. `paths` limits the files (whole shelf otherwise).
    * Applied files are removed from the shelf when `removeApplied`; an empty shelf goes to Recently Deleted.
+   * On conflicts the entry stays active (marked conflicted) until `markResolved`.
    */
   async unshelve(repo: Repository, id: string, paths: string[] | undefined, removeApplied: boolean): Promise<{ conflicts: boolean }> {
     const item = this.get(id);
@@ -115,21 +127,51 @@ export class Shelf {
     if (!files.length) throw new Error(translate('The patch is empty'));
     const patch = files.map(f => requireSection(sections, f.path)).join('');
     const result = await repo.batch(() => applyPatch(repo, patch, files));
-    if (removeApplied) {
-      const remaining = item.files.filter(f => !files.includes(f));
-      if (remaining.length === 0) {
-        item.deleted = true;
-      } else {
-        // Applied files move to a new entry in Recently Deleted, the rest stays.
-        const appliedId = `${item.id}-a${Date.now().toString(36)}`;
-        fs.writeFileSync(this.patchFile(appliedId), patch);
-        this.items.push({ ...item, id: appliedId, files, deleted: true });
-        item.files = remaining;
-        fs.writeFileSync(this.patchFile(item.id), remaining.map(f => requireSection(sections, f.path)).join(''));
-      }
+    // A three-way apply can leave both clean and conflicted paths. Keep the original
+    // patch intact until the user has reviewed the entire result, even on partial restore.
+    if (result.conflicts) {
+      if (item.deleted) this.restore([id]);
+      item.conflicted = true;
+      this.save();
+      return result;
     }
-    this.save();
+    if (!removeApplied) return result;
+    this.archiveApplied(item, files, patch, sections);
     return result;
+  }
+
+  /**
+   * Completes an unshelve that had conflicts: once `paths` no longer conflict, the applied files go to
+   * Recently Deleted exactly like a conflict-free unshelve would have done (`removeApplied`).
+   */
+  async markResolved(id: string, paths: string[] | undefined, removeApplied: boolean) {
+    const item = this.get(id);
+    if (!item || !item.conflicted) return;
+    const sections = checkedSections(this.readPatch(id), item.files);
+    const files = item.files.filter(f => !paths || paths.includes(f.path));
+    if (!removeApplied) {
+      item.conflicted = false;
+      this.save();
+      return;
+    }
+    this.archiveApplied(item, files, files.map(f => requireSection(sections, f.path)).join(''), sections);
+  }
+
+  /** Applied files leave the shelf: the whole entry goes to Recently Deleted, or only the applied part as a new "-a" entry. */
+  private archiveApplied(item: StoredShelf, files: StoredShelf['files'], patch: string, sections: Map<string, string>) {
+    const remaining = item.files.filter(f => !files.includes(f));
+    if (remaining.length === 0) {
+      item.deleted = true;
+    } else {
+      // Applied files move to a new entry in Recently Deleted, the rest stays.
+      const appliedId = `${item.id}-a${Date.now().toString(36)}`;
+      fs.writeFileSync(this.patchFile(appliedId), patch);
+      this.items.push({ ...item, id: appliedId, files, deleted: true, conflicted: false });
+      item.files = remaining;
+      fs.writeFileSync(this.patchFile(item.id), remaining.map(f => requireSection(sections, f.path)).join(''));
+    }
+    item.conflicted = false;
+    this.save();
   }
 
   rename(id: string, name: string) {
@@ -147,7 +189,10 @@ export class Shelf {
       if (!s) continue;
       if (s.deleted || permanently) {
         this.items = this.items.filter(x => x !== s);
-        fs.rmSync(this.patchFile(id), { force: true });
+        const file = this.patchFile(id);
+        if (fs.existsSync(file)) void vscode.workspace.fs.delete(vscode.Uri.file(file), { useTrash: true, recursive: false }).then(undefined, error => {
+          void vscode.window.showWarningMessage(String(error));
+        });
       } else s.deleted = true;
     }
     this.save();
@@ -158,11 +203,12 @@ export class Shelf {
     const s = this.get(id);
     if (!s) return;
     const sections = checkedSections(this.readPatch(id), s.files);
-    s.files = s.files.filter(f => !paths.includes(f.path));
-    if (!s.files.length) {
+    const remaining = s.files.filter(f => !paths.includes(f.path));
+    if (!remaining.length) {
       this.delete([id]);
       return;
     }
+    s.files = remaining;
     fs.writeFileSync(this.patchFile(id), s.files.map(f => requireSection(sections, f.path)).join(''));
     this.save();
   }

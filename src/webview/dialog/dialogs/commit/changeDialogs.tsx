@@ -44,12 +44,14 @@ registerDialog<{ files: Change[]; selected: string[]; name: string; groupByDirec
   const [included, setIncluded] = useState(new Set(props.selected));
   const [name, setName] = useState(props.name);
   const [error, setError] = useState<string>();
-  const ok = async () => setError(await submit({ keys: [...included], name }));
+  const [keep, setKeep] = useState(false);
+  const ok = async () => setError(await submit({ keys: [...included], name, keep }));
   return (
     <DialogFrame
       title={t('Shelve Changes')}
       width={640}
       height={600}
+      left={<Checkbox checked={keep} onChange={setKeep} label={t('Keep local changes')} />}
       resizable
       onCancel={cancel}
       onOk={ok}
@@ -59,7 +61,7 @@ registerDialog<{ files: Change[]; selected: string[]; name: string; groupByDirec
         <>
           <Button onClick={cancel}>{t('Cancel')}</Button>
           <Button primary disabled={!included.size} onClick={ok}>
-            {t('Shelve Changes')}
+            {keep ? t('Save to Shelf') : t('Shelve Changes')}
           </Button>
         </>
       }

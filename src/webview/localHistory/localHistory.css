@@ -186,3 +186,8 @@ body.ij-vscode {
 .lh-files-head {
   padding: 6px 14px;
 }
+/* A change whose snapshot is missing: listed, but visibly not diffable or revertible. */
+.lh-files .st-unavailable {
+  color: var(--fg-secondary);
+  font-style: italic;
+}

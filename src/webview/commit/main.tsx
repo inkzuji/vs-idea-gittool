@@ -73,6 +73,12 @@ function App() {
               ],
             },
             { separator: true },
+            // IntelliJ: Settings → Version Control → Git → "Enable staging area". Changelists are kept and come back.
+            { label: t('Enable Staging Area'), checked: state.settings.stagingArea, action: () => send('setSettings', { stagingArea: !state.settings.stagingArea }) },
+            { separator: true },
+            // IntelliJ: the gear menu of the commit message area → the commit checks before committing.
+            { label: t('Commit Checks…'), action: () => send('configureCommitChecks') },
+            { separator: true },
             { label: t('Show Git Console'), action: () => send('gitCommand', { command: 'ideagittool.showConsole' }) },
             { label: t('Show Git Log'), icon: 'general/history', action: () => send('gitCommand', { command: 'ideagittool.showLog' }) },
           ]}

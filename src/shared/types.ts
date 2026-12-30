@@ -118,6 +118,8 @@ export interface ShelvedChangeList {
   files: Change[];
   /** Deleted shelves stay in "Recently Deleted" until cleaned. */
   deleted?: boolean;
+  /** Unshelving left conflicts; the entry stays active until they are resolved. */
+  conflicted?: boolean;
 }
 
 export interface ChangeListInfo {

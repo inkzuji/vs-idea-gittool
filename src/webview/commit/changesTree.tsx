@@ -11,7 +11,7 @@ export interface FileNodeData {
 }
 
 export interface GroupNodeData {
-  kind: 'changelist' | 'unversioned' | 'ignored' | 'conflicts' | 'repo' | 'dir' | 'shelf' | 'stash' | 'recycled';
+  kind: 'changelist' | 'unversioned' | 'ignored' | 'conflicts' | 'repo' | 'dir' | 'shelf' | 'stash' | 'recycled' | 'staged';
   id?: string;
   root?: string;
   dir?: string;
@@ -34,6 +34,8 @@ export interface FileNodeOptions {
   checkable?: boolean;
   /** Repository name, shown as the hint of files in the repository root (flat mode). */
   repoName?: (root: string) => string;
+  /** Extra hint text of a file row (e.g. the number of selected changes of a split file). */
+  hint?: (c: Change) => string | undefined;
   flat: boolean;
 }
 
@@ -41,6 +43,8 @@ export function fileNode(c: Change, o: FileNodeOptions): TreeNode<NodeData> {
   const name = c.path.slice(c.path.lastIndexOf('/') + 1);
   let hint: string | undefined;
   if (o.flat) hint = dirOf(c.path) || o.repoName?.(c.root);
+  const extra = o.hint?.(c);
+  if (extra) hint = `${hint ? hint + ' ' : ''}${extra}`;
   if (c.oldPath && c.oldPath !== c.path) {
     const from = dirOf(c.oldPath) === dirOf(c.path) ? c.oldPath.slice(c.oldPath.lastIndexOf('/') + 1) : c.oldPath;
     hint = `${hint ? hint + ' ' : ''}${t('— moved from {0}', from)}`;
@@ -64,11 +68,18 @@ export function fileNode(c: Change, o: FileNodeOptions): TreeNode<NodeData> {
 export function groupFiles(
   files: Change[],
   keyPrefix: string,
-  opts: { groupByDirectory: boolean; groupByRepository: boolean; repos: { root: string; name: string; branch?: string }[]; checkable: boolean; fileKey?: (c: Change) => string },
+  opts: {
+    groupByDirectory: boolean;
+    groupByRepository: boolean;
+    repos: { root: string; name: string; branch?: string }[];
+    checkable: boolean;
+    fileKey?: (c: Change) => string;
+    hint?: (c: Change) => string | undefined;
+  },
 ): TreeNode<NodeData>[] {
   const repoName = (root: string) => opts.repos.find(r => r.root === root)?.name ?? repositoryName(root);
   const make = (list: Change[], prefix: string): TreeNode<NodeData>[] =>
-    buildDirectoryTree(list, c => fileNode(c, { key: opts.fileKey, checkable: opts.checkable, repoName, flat: !opts.groupByDirectory }), prefix, {
+    buildDirectoryTree(list, c => fileNode(c, { key: opts.fileKey, checkable: opts.checkable, repoName, hint: opts.hint, flat: !opts.groupByDirectory }), prefix, {
       flat: !opts.groupByDirectory,
     }).map(n => markCheckable(n, opts.checkable));
   const roots = [...new Set(files.map(f => f.root))];

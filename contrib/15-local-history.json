@@ -7,10 +7,10 @@
         "description": "Record Local History: file saves, creations, deletions, renames and external changes (git operations)."
       },
       "ideagittool.localHistory.retentionDays": {
-        "type": "number",
+        "type": "integer",
         "default": 5,
-        "minimum": 1,
-        "description": "Keep Local History for this number of days (IntelliJ: \"Keep local history for N working days\")."
+        "minimum": 0,
+        "description": "Keep Local History for this many days with file changes. Set to 0 to stop recording."
       }
     }
   },

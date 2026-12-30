@@ -2,6 +2,7 @@ import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
 import { changeKey } from '../../shared/commitProtocol';
 import { Change, ChangeListInfo } from '../../shared/types';
+import { ChunkSelection } from './chunks';
 
 interface StoredList {
   id: string;
@@ -13,6 +14,8 @@ interface Stored {
   lists: StoredList[];
   activeId: string;
   assignment: Record<string, string>;
+  /** Chunk selections of one file, keyed as `${root}\u0000${path}\u0000${listId}`: `ChunkSelection` as JSON. */
+  chunks?: Record<string, string>;
 }
 
 const KEY = 'ideagittool.changelists';
@@ -41,15 +44,23 @@ export class ChangeLists {
   private readonly emitter = new vscode.EventEmitter<void>();
   readonly onDidChange = this.emitter.event;
 
+  /** Chunk selections per file and changelist (JSON text), see `chunkKey`. */
+  private chunks: Map<string, string>;
+
   constructor(private readonly memento: vscode.Memento) {
     const s = memento.get<Stored>(KEY);
     this.lists = s?.lists?.length ? s.lists : [{ id: DEFAULT_ID, name: DEFAULT_CHANGELIST_NAME }];
     this.activeId = s && this.lists.some(l => l.id === s.activeId) ? s.activeId : this.lists[0].id;
     this.assignment = new Map(Object.entries(s?.assignment ?? {}));
+    this.chunks = new Map(Object.entries(s?.chunks ?? {}));
+  }
+
+  private stored(): Stored {
+    return { lists: this.lists, activeId: this.activeId, assignment: Object.fromEntries(this.assignment), chunks: Object.fromEntries(this.chunks) };
   }
 
   private save() {
-    void this.memento.update(KEY, { lists: this.lists, activeId: this.activeId, assignment: Object.fromEntries(this.assignment) } satisfies Stored);
+    void this.memento.update(KEY, this.stored());
     this.emitter.fire();
   }
 
@@ -91,7 +102,8 @@ export class ChangeLists {
         dirty = true;
       }
     }
-    if (dirty) void this.memento.update(KEY, { lists: this.lists, activeId: this.activeId, assignment: Object.fromEntries(this.assignment) });
+    this.pruneChunks(keys);
+    if (dirty) void this.memento.update(KEY, this.stored());
     const byList = new Map<string, Change[]>(this.lists.map(l => [l.id, []]));
     for (const c of changes) byList.get(this.listOf(changeKey(c)))!.push(c);
     return this.lists.map(l => ({
@@ -142,12 +154,13 @@ export class ChangeLists {
     this.save();
   }
 
-  /** Removes a changelist; its changes move to the active one (or to the first other list). */
+  /** Removes a changelist; its changes move to the active one (or to the first other list). Chunk selections go with it. */
   remove(id: string) {
     if (this.lists.length <= 1) return;
     this.lists = this.lists.filter(l => l.id !== id);
     if (this.activeId === id) this.activeId = this.lists[0].id;
     for (const [k, v] of this.assignment) if (v === id) this.assignment.delete(k);
+    for (const k of [...this.chunks.keys()]) if (k.endsWith(`\u0000${id}`)) this.chunks.delete(k);
     this.save();
   }
 
@@ -160,5 +173,51 @@ export class ChangeLists {
   move(keys: string[], id: string) {
     for (const k of keys) this.assignment.set(k, id);
     this.save();
+  }
+
+  // ---- Chunks of one file in several changelists (IntelliJ: "Put changes into different changelists") ----
+
+  private chunkKey(key: string, listId: string) {
+    return `${key}\u0000${listId}`;
+  }
+
+  private decode(text: string | undefined): ChunkSelection | undefined {
+    if (!text) return undefined;
+    try {
+      const v = JSON.parse(text);
+      return typeof v?.version === 'string' && Array.isArray(v.selected) ? { version: v.version, selected: v.selected } : undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
+  /** Chunk selections of one file, by changelist id. Only selections with at least one selected row count. */
+  chunkSelections(key: string): Map<string, ChunkSelection> {
+    const out = new Map<string, ChunkSelection>();
+    for (const l of this.lists) {
+      const sel = this.decode(this.chunks.get(this.chunkKey(key, l.id)));
+      if (sel) out.set(l.id, sel);
+    }
+    return out;
+  }
+
+  setChunkSelection(key: string, listId: string, sel: ChunkSelection | undefined) {
+    const k = this.chunkKey(key, listId);
+    if (sel && sel.selected.some(rows => rows.length)) this.chunks.set(k, JSON.stringify(sel));
+    else this.chunks.delete(k);
+    this.save();
+  }
+
+  /** Drops chunk selections of files that no longer have changes. */
+  private pruneChunks(keys: Set<string>) {
+    let dirty = false;
+    for (const k of [...this.chunks.keys()]) {
+      const file = k.slice(0, k.lastIndexOf('\0'));
+      if (!keys.has(file)) {
+        this.chunks.delete(k);
+        dirty = true;
+      }
+    }
+    if (dirty) void this.memento.update(KEY, this.stored());
   }
 }

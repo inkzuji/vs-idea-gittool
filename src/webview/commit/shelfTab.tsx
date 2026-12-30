@@ -4,7 +4,7 @@ import { shortcutKey, isMac } from '../lib/keys';
 import { anchorAt, MenuEntry, showMenu } from '../lib/menu';
 import { t } from '../lib/l10n';
 import { persist, persisted, send } from '../lib/rpc';
-import { CommitViewState, ShelfInfo } from '../../shared/commitProtocol';
+import { changeKey, CommitViewState, ShelfInfo } from '../../shared/commitProtocol';
 import { allGroupKeys, countText, groupFiles, NodeData } from './changesTree';
 import { formatDate } from './format';
 
@@ -19,14 +19,25 @@ export function ShelfTab({ state }: { state: CommitViewState }) {
   const [selection, setSelection] = useState<Set<string>>(new Set());
   const { settings } = state;
 
+  /**
+   * An active shelf whose files are still in conflict after Unshelve: the entry is kept until the
+   * conflicts are resolved, so it is neither unshelved again nor cleaned as "already unshelved".
+   */
+  const conflicted = useMemo(() => {
+    const keys = new Set(state.conflicts.map(c => changeKey(c)));
+    return new Set(state.shelves.filter(s => !s.deleted && s.files.some(f => keys.has(changeKey({ root: f.root, path: f.path })))).map(s => s.id));
+  }, [state.shelves, state.conflicts]);
+
   const nodes = useMemo(() => {
     const make = (s: ShelfInfo): TreeNode<NodeData> => ({
       key: `shelf:${s.id}`,
       label: s.name,
       text: s.name,
       icon: 'vcs/changelist',
-      hint: formatDate(s.date),
-      tip: `${countText(s.files.length)}`,
+      hint: conflicted.has(s.id) ? t('Unresolved conflicts') : formatDate(s.date),
+      tip: conflicted.has(s.id)
+        ? `${countText(s.files.length)} — ${t('Unshelved with conflicts. The changelist stays until the conflicts are resolved.')}`
+        : `${countText(s.files.length)}`,
       data: { kind: 'shelf', id: s.id },
       children: groupFiles(s.files, `shelf:${s.id}/`, {
         groupByDirectory: settings.groupByDirectory,
@@ -49,7 +60,7 @@ export function ShelfTab({ state }: { state: CommitViewState }) {
       });
     }
     return active;
-  }, [state.shelves, settings.groupByDirectory, settings.showRecycledShelves]);
+  }, [state.shelves, state.conflicts, settings.groupByDirectory, settings.showRecycledShelves]);
 
   const byKey = useMemo(() => {
     const m = new Map<string, TreeNode<NodeData>>();
@@ -94,8 +105,10 @@ export function ShelfTab({ state }: { state: CommitViewState }) {
 
   const unshelveSilently = (sel?: TreeNode<NodeData>[]) => {
     const { shelves, files } = selected(sel);
-    if (shelves.length) send('unshelveSilently', { ids: shelves });
-    for (const [id, paths] of files) if (!shelves.includes(id)) send('unshelveSilently', { ids: [id], paths });
+    // A shelf kept because its unshelve produced conflicts must be resolved, not applied again.
+    const ready = shelves.filter(id => !conflicted.has(id));
+    if (ready.length) send('unshelveSilently', { ids: ready });
+    for (const [id, paths] of files) if (!shelves.includes(id) && !conflicted.has(id)) send('unshelveSilently', { ids: [id], paths });
   };
 
   const del = (sel?: TreeNode<NodeData>[]) => {
@@ -109,11 +122,12 @@ export function ShelfTab({ state }: { state: CommitViewState }) {
     const ids = [...new Set([...shelves, ...files.keys()])];
     const one = ids.length === 1 ? ids[0] : undefined;
     const isDeleted = ids.some(id => state.shelves.find(s => s.id === id)?.deleted);
+    const inConflict = ids.some(id => conflicted.has(id));
     const paths = one && !shelves.length ? files.get(one) : undefined;
     const f = firstFile(sel);
     const entries: MenuEntry[] = [
-      { label: t('Unshelve…'), icon: 'vcs/unshelve', shortcut: 'Ctrl+Shift+U', disabled: !one, action: () => send('unshelve', { id: one, paths }) },
-      { label: t('Unshelve Silently'), icon: 'vcs/unshelve', shortcut: 'Ctrl+Alt+U', disabled: !ids.length, action: () => unshelveSilently(sel) },
+      { label: t('Unshelve…'), icon: 'vcs/unshelve', shortcut: 'Ctrl+Shift+U', disabled: !one || inConflict, action: () => send('unshelve', { id: one, paths }) },
+      { label: t('Unshelve Silently'), icon: 'vcs/unshelve', shortcut: 'Ctrl+Alt+U', disabled: !ids.length || inConflict, action: () => unshelveSilently(sel) },
       ...(isDeleted ? [{ label: t('Restore'), action: () => send('restoreShelves', { ids }) }] : []),
       { label: t('Show Diff'), icon: 'vcs/diff', shortcut: 'Ctrl+D', disabled: !f, action: () => showDiff(sel) },
       { label: t('Compare with Local'), disabled: !f, action: () => f && send('shelfCompareWithLocal', f) },

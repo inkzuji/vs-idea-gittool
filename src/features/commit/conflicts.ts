@@ -6,13 +6,13 @@ import { Ctx } from '../../context';
 import { Repository } from '../../git/repository';
 import { showDialog } from '../../host/dialog';
 import { shortHash, toGitUri } from '../../host/gitContent';
-import { confirmDialog, notifySuccess } from '../../host/ui';
+import { confirmDialog } from '../../host/ui';
 import { WebviewConnection } from '../../host/webviewHost';
 import { changeKey } from '../../shared/commitProtocol';
 import { joinText, MergeModel, splitText } from '../../shared/mergeModel';
 import { MergeFinish, TitleParts } from '../../shared/mergeProtocol';
 import { Change } from '../../shared/types';
-import { acceptSide, addFiles, conflictKind } from './gitOps';
+import { addFiles, conflictKind } from './gitOps';
 import { isBinary, MergeTool } from './mergeTool';
 
 /** A row of the Conflicts dialog. */
@@ -32,6 +32,7 @@ export interface ConflictRow {
   /** Can be merged in the three-pane window (text on both sides). */
   mergeable: boolean;
   reviewed: boolean;
+  side?: 'yours' | 'theirs';
 }
 
 export interface ConflictsPayload {
@@ -81,35 +82,46 @@ interface FileModel {
   file: MergeSessionFile;
 }
 
+function changed(file: string) {
+  return new Error(translate('File changed during merge: {0}', file));
+}
+
 /** Git's conflict stages cannot reconstruct manual edits made before this session. */
 export class MergeSessionFile {
-  private readonly original: Buffer;
+  private readonly original: Buffer | undefined;
+  private readonly mode: number | undefined;
   private lastWrite?: Buffer;
 
-  constructor(private readonly file: string) {
+  constructor(private readonly file: string, allowMissing = false) {
+    this.mode = fs.lstatSync(file, { throwIfNoEntry: false })?.mode;
     this.original = this.read();
+    if (!allowMissing && !this.original) throw changed(file);
   }
 
   private read() {
-    if (!fs.lstatSync(this.file).isFile() || vscode.workspace.textDocuments?.some(d => d.isDirty && d.uri.fsPath === this.file)) {
-      throw new Error(translate('File changed during merge: {0}', this.file));
+    const st = fs.lstatSync(this.file, { throwIfNoEntry: false });
+    if (st?.mode !== this.mode || (st && !st.isFile()) || vscode.workspace.textDocuments?.some(d => d.isDirty && d.uri.fsPath === this.file)) {
+      throw changed(this.file);
     }
-    return fs.readFileSync(this.file);
+    return st && fs.readFileSync(this.file);
   }
 
   checkUnchanged() {
-    if (!this.read().equals(this.lastWrite ?? this.original)) throw new Error(translate('File changed during merge: {0}', this.file));
+    const bytes = this.read();
+    const expected = this.lastWrite ?? this.original;
+    if (bytes ? !expected || !bytes.equals(expected) : expected) throw changed(this.file);
   }
 
   save(text: string) {
     this.checkUnchanged();
+    if (!this.original) throw changed(this.file);
     const bytes = Buffer.from(text);
     fs.writeFileSync(this.file, bytes);
     this.lastWrite = bytes;
   }
 
   restore() {
-    if (!this.lastWrite) return;
+    if (!this.lastWrite || !this.original) return;
     this.checkUnchanged();
     fs.writeFileSync(this.file, this.original);
     this.lastWrite = undefined;
@@ -118,6 +130,26 @@ export class MergeSessionFile {
   get saved() {
     return this.lastWrite !== undefined;
   }
+}
+
+/** Compare exact mode, object id and stage for each path, including add/delete conflicts. */
+async function conflictStages(repo: Repository) {
+  const stages = new Map<string, string>();
+  const raw = await repo.execText(['ls-files', '-u', '-z'], { quiet: true });
+  for (const entry of raw.split('\0')) {
+    if (!entry) continue;
+    const tab = entry.indexOf('\t');
+    const file = entry.slice(tab + 1);
+    stages.set(file, (stages.get(file) ?? '') + entry.slice(0, tab) + '\n');
+  }
+  return stages;
+}
+
+interface ConflictSnapshot {
+  stages: string;
+  file: MergeSessionFile;
+  reverse: boolean;
+  choice?: 'ours' | 'theirs' | 'editor';
 }
 
 /**
@@ -134,6 +166,8 @@ export class ConflictsController {
   private dialog: WebviewConnection | undefined;
   private readonly mergeTool: MergeTool;
   private readonly models = new Map<string, FileModel>();
+  private readonly snapshots = new Map<string, ConflictSnapshot>();
+  private generation = 0;
   /** Keys of the files the dialog was opened for. */
   private files: string[] = [];
   private resolvePressedOnce = false;
@@ -197,6 +231,8 @@ export class ConflictsController {
     const key = changeKey(c);
     const s = this.sides(c);
     const m = this.models.get(key);
+    const snapshot = this.snapshots.get(key);
+    const choice = snapshot?.choice;
     return {
       key,
       root: c.root,
@@ -206,9 +242,10 @@ export class ConflictsController {
       yours: s.yoursDeleted ? translate('Deleted') : translate('Modified'),
       theirs: s.theirsDeleted ? translate('Deleted') : translate('Modified'),
       badge: m ? { resolved: m.model.resolvedCount(), total: m.model.changes.length } : undefined,
-      resolved: !!m && m.model.unresolved.length === 0,
+      resolved: !!choice || (!!m?.file.saved && m.model.unresolved.length === 0),
+      side: choice && choice !== 'editor' ? ((choice === 'ours') !== snapshot!.reverse ? 'yours' : 'theirs') : undefined,
       mergeable: !s.yoursDeleted && !s.theirsDeleted,
-      reviewed: !!m?.wasReviewed,
+      reviewed: !!choice || !!m?.wasReviewed,
     };
   }
 
@@ -287,10 +324,50 @@ export class ConflictsController {
 
   // ---------------------------------------------------------------- models
 
+  private snapshot(c: Change): ConflictSnapshot {
+    const snapshot = this.snapshots.get(changeKey(c));
+    if (!snapshot) throw changed(c.path);
+    return snapshot;
+  }
+
+  private async capture(files: Change[]) {
+    const roots = new Set(files.map(c => c.root));
+    for (const root of roots) {
+      const repo = this.ctx.repos.get(root)!;
+      const stages = await conflictStages(repo);
+      for (const c of files.filter(x => x.root === root)) {
+        const entries = stages.get(c.path);
+        if (!entries) throw changed(c.path);
+        this.snapshots.set(changeKey(c), { stages: entries, file: new MergeSessionFile(repo.absPath(c.path), true), reverse: this.reversed(repo) });
+      }
+    }
+  }
+
+  private async check(files: Change[]) {
+    for (const root of new Set(files.map(c => c.root))) {
+      const repo = this.ctx.repos.get(root);
+      if (!repo) throw changed(root);
+      const stages = await conflictStages(repo);
+      for (const c of files.filter(x => x.root === root)) {
+        const snapshot = this.snapshot(c);
+        if (stages.get(c.path) !== snapshot.stages || this.reversed(repo) !== snapshot.reverse) throw changed(c.path);
+      }
+    }
+    for (const c of files) this.snapshot(c).file.checkUnchanged();
+  }
+
   private async revisions(c: Change) {
     const repo = this.ctx.repos.get(c.root)!;
-    const rev = this.reversed(repo);
-    const [base, yours, theirs] = await Promise.all([repo.show(':1', c.path), repo.show(rev ? ':3' : ':2', c.path), repo.show(rev ? ':2' : ':3', c.path)]);
+    const { reverse, stages } = this.snapshot(c);
+    // Read the captured objects. A failed read must never masquerade as an empty file.
+    const read = async (stage: number) => {
+      const entry = stages.split('\n').find(line => line.endsWith(` ${stage}`));
+      if (!entry && stage === 1) return Buffer.alloc(0);
+      if (!entry) throw changed(c.path);
+      const result = await repo.exec(['cat-file', 'blob', entry.split(' ')[1]], { binary: true, quiet: true });
+      return result.buffer!;
+    };
+    const [base, yours, theirs] = await Promise.all([read(1), read(reverse ? 3 : 2), read(reverse ? 2 : 3)]);
     return { base, yours, theirs };
   }
 
@@ -300,13 +377,15 @@ export class ConflictsController {
     const existing = this.models.get(key);
     if (existing) return existing;
     if (!this.row(c).mergeable) return undefined;
+    const snapshot = this.snapshot(c);
     const r = await this.revisions(c);
+    if (snapshot !== this.snapshot(c)) throw changed(c.path);
     if (isBinary(r.base) || isBinary(r.yours) || isBinary(r.theirs)) return undefined;
     const b = splitText(r.base.toString('utf8'));
     const l = splitText(r.yours.toString('utf8'));
     const t = splitText(r.theirs.toString('utf8'));
     const model = MergeModel.create(b.lines, l.lines, t.lines, this.mergeTool.settings().ignore);
-    const fm: FileModel = { model, crlf: l.crlf || t.crlf || b.crlf, wasReviewed: false, file: new MergeSessionFile(path.join(c.root, c.path)) };
+    const fm: FileModel = { model, crlf: l.crlf || t.crlf || b.crlf, wasReviewed: false, file: snapshot.file };
     this.models.set(key, fm);
     return fm;
   }
@@ -338,16 +417,23 @@ export class ConflictsController {
       return { remaining: conflicts.length };
     }
     this.files = conflicts.map(c => changeKey(c)).filter(k => !keys || keys.includes(k));
+    if (!this.files.length) return { remaining: conflicts.length };
     this.models.clear();
+    this.snapshots.clear();
+    await this.capture(this.current());
+    const generation = ++this.generation;
     this.resolvePressedOnce = false;
     this.status = '';
-    let closing = false;
+    let finished = false;
+    let finishing: Promise<void> | undefined;
     await showDialog('commit.conflicts', this.payload(), {
       title: translate('Conflicts'),
       onOpen: conn => {
         this.dialog = conn;
         // Resolve Conflicts… in the editor: the merge window of the file opens over the dialog.
-        if (opts.openMerge) setTimeout(() => void this.resolveManually(this.files), 0);
+        if (opts.openMerge) setTimeout(() => {
+          if (this.generation === generation) void this.resolveManually(this.files).catch(error => vscode.window.showWarningMessage(String(error)));
+        }, 0);
       },
       handlers: {
         load: () => this.payload(),
@@ -356,71 +442,86 @@ export class ConflictsController {
         revert: (p: { keys: string[] }) => this.revertResolution(p.keys),
         resolveAutomatically: () => this.resolveAutomatically(),
         acceptAndFinish: async () => {
-          await this.finishResolution();
-          closing = true;
-          this.dialog?.post('close');
+          if (!this.payload().canFinish || finishing) return;
+          this.setBusy(true);
+          try {
+            finishing = this.finishResolution();
+            await finishing;
+            finished = true;
+            this.dialog?.post('close');
+          } finally {
+            finishing = undefined;
+            this.setBusy(false);
+          }
         },
         close: async () => {
-          const partial = [...this.models.values()].some(m => m.model.resolvedCount() > 0 && m.model.unresolved.length > 0);
-          if (partial) {
+          if (this.busy) return false;
+          if ([...this.snapshots.values()].some(s => s.choice || s.file.saved)) {
             const discard = translate('Discard Changes');
             const a = await vscode.window.showWarningMessage(
               translate('Discard Changes?'),
-              { modal: true, detail: translate('Closing the dialog will discard your changes in partially resolved files') },
+              { modal: true, detail: translate('Closing will discard the merge results and pending choices in this dialog.') },
               discard,
               translate('Continue Merge'),
             );
-            if (a !== discard) return false;
+            if (a !== discard || this.generation !== generation) return false;
           }
-          await this.finishResolution();
-          closing = true;
           this.dialog?.post('close');
           return true;
         },
       },
     });
-    // Closed with the window's X: like doCancelAction.
+    // The window's X and Close both cancel. Only an explicit finish can stage files.
     try {
-      if (!closing) await this.finishResolution();
+      if (finishing) await finishing;
     } finally {
+      this.generation++;
+      if (!finished) this.discard();
       this.dialog = undefined;
       this.models.clear();
+      this.snapshots.clear();
+      this.pending.clear();
       this.files = [];
+      this.busy = false;
       await Promise.all(this.ctx.repos.repositories.map(r => r.refresh()));
     }
     return { remaining: this.conflicts(root).length };
   }
 
-  /**
-   * MultipleFileMergeDialog.finishResolution: resolved files are marked resolved in git (staged);
-   * partially merged results are discarded and the conflict is restored.
-   */
-  private async finishResolution() {
-    const byRoot = new Map<string, Change[]>();
-    for (const c of this.current()) {
-      const m = this.models.get(changeKey(c));
-      if (!m?.file.saved) continue;
+  private discard() {
+    for (const snapshot of this.snapshots.values()) {
       try {
-        m.file.checkUnchanged();
+        snapshot.file.restore();
       } catch (error) {
-        // Leave externally edited files unmerged, so the dialog can still close.
         void vscode.window.showWarningMessage(error instanceof Error ? error.message : String(error));
-        continue;
       }
-      if (m.model.unresolved.length) {
-        m.file.restore();
-        continue;
-      }
-      const files = byRoot.get(c.root) ?? [];
-      files.push(c);
-      byRoot.set(c.root, files);
     }
-    for (const [root, files] of byRoot) {
-      const repo = this.ctx.repos.get(root);
-      if (!repo) continue;
+  }
+
+  private async finishResolution() {
+    const files = this.current();
+    if (!files.length || files.length !== this.files.length || files.some(c => !this.row(c).resolved)) throw new Error(translate('The conflicts have changed. Reopen the dialog.'));
+    await this.check(files);
+    for (const root of new Set(files.map(c => c.root))) {
+      const repo = this.ctx.repos.get(root)!;
+      const list = files.filter(c => c.root === root);
       await repo.batch(async () => {
-        for (const c of files) this.models.get(changeKey(c))!.file.checkUnchanged();
-        await addFiles(repo, files.map(c => c.path), true);
+        for (const c of list) {
+          const snapshot = this.snapshot(c);
+          const side = snapshot.choice;
+          if (!side || side === 'editor') continue;
+          await this.check([c]);
+          const stage = side === 'ours' ? 2 : 3;
+          if (snapshot.stages.includes(` ${stage}\n`)) {
+            await repo.exec(['--literal-pathspecs', 'checkout', `--${side}`, '--', c.path]);
+          } else if (fs.existsSync(repo.absPath(c.path))) {
+            await vscode.workspace.fs.delete(vscode.Uri.file(repo.absPath(c.path)), { useTrash: true, recursive: false });
+          }
+          snapshot.file = new MergeSessionFile(repo.absPath(c.path), true);
+        }
+        await this.check(list);
+        await addFiles(repo, list.map(c => c.path), true);
+        for (const c of list) this.snapshots.delete(changeKey(c));
       });
     }
   }
@@ -444,7 +545,9 @@ export class ConflictsController {
 
   /** "Resolve Manually" / "Review Changes" / double click: opens the merge window file after file. */
   async resolveManually(selected: string[]) {
+    const generation = this.generation;
     for (const c of this.filesToOpen(selected)) {
+      if (generation !== this.generation || this.busy) return;
       const r = await this.openMerge(c);
       this.pushRows();
       if (r === 'CANCEL') return;
@@ -455,12 +558,13 @@ export class ConflictsController {
   private async openMerge(c: Change): Promise<MergeFinish['result']> {
     const repo = this.ctx.repos.get(c.root);
     if (!repo) return 'CANCEL';
+    await this.check([c]);
+    const fm = await this.prepareModel(c);
+    if (!fm) return this.chooseSide(c);
     if (vscode.workspace.getConfiguration('ideagittool').get<boolean>('merge.useVsCodeMergeEditor', false)) {
       await this.openVsCodeMergeEditor(c);
       return 'CANCEL';
     }
-    const fm = await this.prepareModel(c);
-    if (!fm) return this.chooseSide(c);
     const r = await this.revisions(c);
     const context = this.context(repo);
     const finish = await this.mergeTool.open(
@@ -474,7 +578,8 @@ export class ConflictsController {
       },
     );
     const modified = finish.lines.length > 0 && (finish.contentModified || finish.lines.join('\n') !== fm.model.lines.join('\n'));
-    if (finish.result !== 'CANCEL' || modified) fm.file.checkUnchanged();
+    if (this.models.get(changeKey(c)) !== fm) return 'CANCEL';
+    if (finish.result !== 'CANCEL' || modified) await this.check([c]);
     if (finish.lines.length) {
       fm.model.lines = finish.lines;
       fm.model.states = finish.states;
@@ -510,23 +615,20 @@ export class ConflictsController {
       ],
     });
     if (!r || r.button === 'cancel') return 'CANCEL';
-    await this.acceptInGit([c], r.button === 'left');
+    await this.check([c]);
+    this.choose(c, r.button === 'left');
     return r.button === 'left' ? 'LEFT' : 'RIGHT';
   }
 
-  /** Accepts a side through git (not mergeable files): the file leaves the dialog. */
-  private async acceptInGit(list: Change[], yours: boolean) {
-    const byRoot = new Map<string, Change[]>();
-    for (const c of list) byRoot.set(c.root, [...(byRoot.get(c.root) ?? []), c]);
-    for (const [root, changes] of byRoot) {
-      const repo = this.ctx.repos.get(root)!;
-      const side = yours !== this.reversed(repo) ? 'ours' : 'theirs';
-      await repo.batch(() => acceptSide(repo, changes, side));
-    }
+  private choose(c: Change, yours: boolean) {
+    const snapshot = this.snapshot(c);
+    snapshot.choice = yours !== snapshot.reverse ? 'ours' : 'theirs';
   }
 
   /** Accept 'Yours' / Accept 'Theirs' (acceptForResolution). */
   async accept(keys: string[], yours: boolean) {
+    if (this.busy) return;
+    const generation = this.generation;
     const list = this.current().filter(c => keys.includes(changeKey(c)));
     const iterative: FileModel[] = [];
     const other: Change[] = [];
@@ -537,8 +639,7 @@ export class ConflictsController {
         if (fm) iterative.push(fm);
         else other.push(c);
       }
-      if (other.length) await this.acceptInGit(other, yours);
-      if (iterative.length && iterative.some(fm => fm.model.resolvedCount() > 0)) {
+      if (iterative.some(fm => fm.file.saved || fm.model.contentModified || fm.model.resolvedCount() > 0)) {
         const d = this.description();
         const label = yours ? d.yours : d.theirs;
         const discardAndAccept = translate('Discard and Accept');
@@ -555,6 +656,9 @@ export class ConflictsController {
         );
         if (a !== discardAndAccept) return;
       }
+      if (generation !== this.generation) return;
+      await this.check(list);
+      for (const c of other) this.choose(c, yours);
       for (const fm of iterative) {
         fm.file.checkUnchanged();
         fm.model.acceptRevisionForSide(yours ? 'left' : 'right');
@@ -585,6 +689,8 @@ export class ConflictsController {
     );
     if (a !== revert) return;
     for (const c of this.current().filter(x => keys.includes(changeKey(x)))) {
+      const snapshot = this.snapshot(c);
+      snapshot.choice = undefined;
       const fm = this.models.get(changeKey(c));
       if (!fm) continue;
       fm.file.restore();
@@ -596,6 +702,7 @@ export class ConflictsController {
 
   /** "Resolve All Simple Conflicts": applies non-conflicting changes and resolves simple conflicts in every file. */
   async resolveAutomatically() {
+    if (this.busy) return;
     this.resolvePressedOnce = true;
     this.status = '';
     this.setBusy(true);
@@ -606,7 +713,7 @@ export class ConflictsController {
       for (const c of files) {
         const fm = await this.prepareModel(c);
         if (!fm) continue;
-        fm.file.checkUnchanged();
+        await this.check([c]);
         if (fm.model.resolveAllChangesAutomatically()) {
           fm.model.takeEdits();
           fm.wasReviewed = false;
@@ -621,6 +728,9 @@ export class ConflictsController {
         unresolved += fm.model.unresolved.length;
         if (fm.model.unresolved.length) filesWithUnresolved++;
       }
+      const other = this.current().filter(c => !this.models.has(changeKey(c)) && !this.row(c).resolved).length;
+      unresolved += other;
+      filesWithUnresolved += other;
       const byAuto = resolved - resolvedBefore;
       const resolvedText = () => (byAuto === 1 ? translate('1 conflict resolved.') : translate('{0} conflicts resolved.', byAuto));
       const remainingText = () =>
@@ -690,11 +800,13 @@ export class ConflictsController {
     if (text === p.initial || /^(<{7}|>{7})( |$)/m.test(text)) return;
     const repo = this.ctx.repos.get(p.root);
     if (!repo || !repo.status.conflicts.some(c => c.path === p.path)) return;
-    await repo.batch(() => addFiles(repo, [p.path], true));
-    void notifySuccess(translate('Conflict resolved'), p.path, {
-      label: translate('Undo'),
-      run: () => repo.batch(() => repo.exec(['--literal-pathspecs', 'checkout', '-m', '--', p.path])),
-    });
+    const key = changeKey(p);
+    const snapshot = this.snapshots.get(key);
+    if (!snapshot) return;
+    snapshot.file = new MergeSessionFile(result.fsPath);
+    snapshot.choice = 'editor';
+    this.models.delete(key);
+    this.pushRows();
   }
 }
 

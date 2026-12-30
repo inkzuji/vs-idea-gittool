@@ -50,15 +50,43 @@ test('unknown history before the first event uses its "before" state', () => {
   assert.equal(s.stateBefore('/w/never.txt', label.id), undefined);
 });
 
-test('purge drops old events and unreferenced content', () => {
+test('purge keeps the last days with changes and detaches the rest', () => {
   const dir = tmp();
   const s = new LocalHistoryStore(dir);
+  const now = Date.now();
+  const day = 86400_000;
   const old = s.putContent('old');
   const fresh = s.putContent('fresh');
-  s.record({ kind: 'create', path: '/w/o', before: null, after: old, ts: Date.now() - 10 * 86400_000 });
-  s.record({ kind: 'create', path: '/w/f', before: null, after: fresh });
-  s.purge(5);
-  assert.equal(s.events.length, 1);
+  // Seven different days with changes; five are kept, so the two oldest days are purged.
+  for (const ago of [9, 8, 4, 3, 2, 1, 0]) {
+    s.record({ kind: 'create', path: `/w/d${ago}`, before: null, after: ago >= 8 ? old : fresh, ts: now - ago * day });
+  }
+  const expired = s.purge(5, now);
+  assert.deepEqual(s.events.map(e => e.path), ['/w/d4', '/w/d3', '/w/d2', '/w/d1', '/w/d0']);
+  // Content that nothing refers to any more is handed back for disposal instead of being deleted here.
+  assert.equal(expired.length, 1);
+  assert.equal(s.getContent(old), undefined);
+  assert.equal(s.getContent(fresh)!.toString(), 'fresh');
+  assert.equal(new LocalHistoryStore(dir).events.length, 5);
+});
+
+test('purge counts days with changes, not calendar days', () => {
+  const dir = tmp();
+  const s = new LocalHistoryStore(dir);
+  const now = Date.now();
+  const old = s.putContent('old');
+  const fresh = s.putContent('fresh');
+  // Two days with changes, ten days apart: two active days, however old the earlier one is.
+  s.record({ kind: 'create', path: '/w/o', before: null, after: old, ts: now - 10 * 86400_000 });
+  s.record({ kind: 'create', path: '/w/f', before: null, after: fresh, ts: now });
+  assert.deepEqual(s.purge(5, now), []);
+  assert.equal(s.events.length, 2);
+  // Days without a file change do not count, so the limit is not reached by waiting.
+  assert.deepEqual(s.purge(2, now - 30 * 86400_000), []);
+  assert.equal(s.events.length, 2);
+  // Keeping a single active day drops the older one and hands back its content.
+  assert.equal(s.purge(1, now).length, 1);
+  assert.deepEqual(s.events.map(e => e.path), ['/w/f']);
   assert.equal(s.getContent(old), undefined);
   assert.equal(s.getContent(fresh)!.toString(), 'fresh');
   assert.equal(new LocalHistoryStore(dir).events.length, 1);

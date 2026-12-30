@@ -19,6 +19,7 @@ interface ConflictRow {
   resolved: boolean;
   mergeable: boolean;
   reviewed: boolean;
+  side?: 'yours' | 'theirs';
 }
 
 interface Payload {
@@ -116,7 +117,7 @@ registerDialog<Payload>('commit.conflicts', ({ props, cancel }) => {
   const disabled = data.busy || opening;
   const resolvedSelected = sel.some(r => r.resolved);
   const allSelectedResolved = sel.every(r => r.resolved);
-  const onlyRevertable = sel.length > 0 && sel.every(r => (r.badge?.resolved ?? 0) > 0);
+  const onlyRevertable = sel.length > 0 && sel.every(r => !!r.side || (r.badge?.resolved ?? 0) > 0);
   const yoursLabel = sideLabel(data.yours, t('Yours'));
   const theirsLabel = sideLabel(data.theirs, t('Theirs'));
 
@@ -170,6 +171,7 @@ registerDialog<Payload>('commit.conflicts', ({ props, cancel }) => {
     return (
       <td class="conflicts-side">
         <span class="conflicts-side-label">{yours ? row.yours : row.theirs}</span>
+        {row.side === (yours ? 'yours' : 'theirs') && <Icon name="general/greenCheckmark" />}
         {show && (
           <button
             class="btn conflicts-accept"
@@ -221,7 +223,7 @@ registerDialog<Payload>('commit.conflicts', ({ props, cancel }) => {
       </div>
       <div class="conflicts-actions">
         <Button
-          disabled={!data.canResolveAutomatically}
+          disabled={disabled || !data.canResolveAutomatically}
           tip={
             data.busy
               ? undefined

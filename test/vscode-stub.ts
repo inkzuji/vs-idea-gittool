@@ -1,4 +1,7 @@
 // Minimal stand-in for the vscode module so that host logic can run in node:test.
+import { mkdtempSync, renameSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { basename, join } from 'node:path';
 export class EventEmitter<T> {
   private listeners: ((e: T) => void)[] = [];
   event = (l: (e: T) => void) => {
@@ -11,6 +14,13 @@ export class EventEmitter<T> {
   dispose() {}
 }
 export const workspace = {
+  fs: {
+    async delete(uri: { fsPath: string }, options: { useTrash?: boolean; recursive?: boolean }) {
+      if (!options.useTrash || options.recursive) throw new Error('Expected non-recursive trash');
+      const trash = mkdtempSync(join(tmpdir(), 'ideagittool-test-trash-'));
+      renameSync(uri.fsPath, join(trash, basename(uri.fsPath)));
+    },
+  },
   getConfiguration: () => ({ get: (_k: string, d: unknown) => d }),
   createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
   onDidChangeWorkspaceFolders: () => ({ dispose() {} }),

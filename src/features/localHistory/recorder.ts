@@ -1,10 +1,11 @@
-import * as crypto from 'node:crypto';
+import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
 import { Ctx } from '../../context';
 import { Repository } from '../../git/repository';
+import { checkTarget, RestoreTarget, restoreContent } from './revert';
 import { FileState, LhEvent, LocalHistoryStore, normPath } from './store';
 
 const MAX_SIZE = 2 * 1024 * 1024;
@@ -39,27 +40,41 @@ export class LocalHistoryRecorder implements vscode.Disposable {
 
   constructor(private readonly ctx: Ctx) {
     const folders = (vscode.workspace.workspaceFolders ?? []).map(f => f.uri.fsPath).sort().join('\n');
-    const key = crypto.createHash('sha1').update(folders || 'no-folder').digest('hex').slice(0, 16);
+    const key = createHash('sha1').update(folders || 'no-folder').digest('hex').slice(0, 16);
     this.store = new LocalHistoryStore(path.join(ctx.extension.globalStorageUri.fsPath, 'local-history', key));
-    try {
-      this.store.purge(this.retentionDays);
-    } catch {
-      // purge is best effort
-    }
+    this.purge();
     this.hook();
   }
 
+  private purge() {
+    try {
+      for (const file of this.store.purge(this.retentionDays)) {
+        void vscode.workspace.fs.delete(vscode.Uri.file(file), { useTrash: true, recursive: false }).then(undefined, error => void vscode.window.showWarningMessage(String(error)));
+      }
+    } catch {
+      // purge is best effort
+    }
+  }
+
   get retentionDays(): number {
-    return vscode.workspace.getConfiguration('ideagittool.localHistory').get<number>('retentionDays', 5);
+    return Math.max(0, Math.floor(vscode.workspace.getConfiguration('ideagittool.localHistory').get<number>('retentionDays', 5)));
   }
 
   get enabled(): boolean {
-    return vscode.workspace.getConfiguration('ideagittool.localHistory').get<boolean>('enabled', true);
+    return this.retentionDays > 0 && vscode.workspace.getConfiguration('ideagittool.localHistory').get<boolean>('enabled', true);
   }
 
   private hook() {
     const ws = vscode.workspace;
-    ws.onWillSaveTextDocument(e => this.enabled && e.document.uri.scheme === 'file' && this.beforeSave.set(normPath(e.document.uri.fsPath), this.readState(e.document.uri.fsPath)), null, this.disposables);
+    ws.onDidChangeConfiguration(e => {
+      if (!e.affectsConfiguration('ideagittool.localHistory')) return;
+      this.queue.clear();
+      this.pendingDeletes.clear();
+      this.beforeSave.clear();
+      this.baseline.clear();
+      if (this.enabled) this.purge();
+    }, null, this.disposables);
+    ws.onWillSaveTextDocument(e => this.enabled && e.document.uri.scheme === 'file' && !this.skip(e.document.uri.fsPath) && this.beforeSave.set(normPath(e.document.uri.fsPath), this.readState(e.document.uri.fsPath)), null, this.disposables);
     ws.onDidSaveTextDocument(d => this.enabled && d.uri.scheme === 'file' && this.onSaved(d.uri.fsPath), null, this.disposables);
     ws.onDidCreateFiles(e => this.enabled && this.onCreated(e.files), null, this.disposables);
     ws.onWillDeleteFiles(e => this.enabled && this.onWillDelete(e.files), null, this.disposables);
@@ -110,11 +125,11 @@ export class LocalHistoryRecorder implements vscode.Disposable {
   /** Reads a file into the store: hash, null when missing, undefined when too big or a directory. */
   readState(p: string): FileState {
     try {
-      const st = fs.statSync(p);
+      const st = fs.lstatSync(p);
       if (!st.isFile() || st.size > MAX_SIZE) return undefined;
       return this.store.putContent(fs.readFileSync(p));
-    } catch {
-      return null;
+    } catch (error) {
+      return (error as NodeJS.ErrnoException).code === 'ENOENT' ? null : undefined;
     }
   }
 
@@ -135,11 +150,10 @@ export class LocalHistoryRecorder implements vscode.Disposable {
     if (this.skip(file)) return;
     const p = normPath(file);
     const after = this.readState(file);
-    let before = this.beforeSave.has(p) ? this.beforeSave.get(p) : this.store.latestState(p);
+    const before = this.beforeSave.has(p) ? this.beforeSave.get(p) : this.store.latestState(p);
     this.beforeSave.delete(p);
-    if (before === undefined) before = this.store.latestState(p);
     this.markRecent(p);
-    if (after === undefined || before === after) return;
+    if (after !== undefined && before === after) return;
     this.fire(this.store.record({ kind: before === null ? 'create' : 'change', path: p, before, after }));
   }
 
@@ -151,7 +165,7 @@ export class LocalHistoryRecorder implements vscode.Disposable {
         if (this.skip(f)) continue;
         this.markRecent(f);
         const after = this.readState(f);
-        if (after) out.push(this.store.record({ kind: 'create', path: normPath(f), before: null, after, group }));
+        if (after !== null) out.push(this.store.record({ kind: 'create', path: normPath(f), before: null, after, group }));
       }
     }
     this.fire(...out);
@@ -175,7 +189,7 @@ export class LocalHistoryRecorder implements vscode.Disposable {
         if (p !== root && !p.startsWith(root + '/')) continue;
         this.pendingDeletes.delete(p);
         this.markRecent(p);
-        if (before) out.push(this.store.record({ kind: 'delete', path: p, before, after: null, group }));
+        if (before !== null) out.push(this.store.record({ kind: 'delete', path: p, before, after: null, group }));
       }
     }
     this.fire(...out);
@@ -206,7 +220,7 @@ export class LocalHistoryRecorder implements vscode.Disposable {
       if (out.length >= MAX_DIR_FILES) return;
       let st: fs.Stats;
       try {
-        st = fs.statSync(x);
+        st = fs.lstatSync(x);
       } catch {
         // Already gone (delete): the path itself is the file.
         out.push(x);
@@ -258,7 +272,7 @@ export class LocalHistoryRecorder implements vscode.Disposable {
     }
     const batch = [...expanded].filter(([p]) => !this.isRecent(p));
     this.queue.clear();
-    if (!batch.length) return;
+    if (!this.enabled || !batch.length) return;
     const ignored = await this.ignoredPaths(batch.map(([p]) => p));
     const group = this.store.newGroup();
     const out: LhEvent[] = [];
@@ -267,16 +281,16 @@ export class LocalHistoryRecorder implements vscode.Disposable {
       const exists = fs.existsSync(p);
       if (exists && fs.statSync(p).isDirectory()) continue;
       const after = exists ? this.readState(p) : null;
-      if (after === undefined) continue;
       let before = this.store.latestState(p);
       // A baseline read before the change started is the best "before"; one read later may already
       // contain the change, then the git version is used.
       const base = this.baseline.get(p);
       if (before === undefined && base && base.time < batchStart) before = base.state;
-      if (before === undefined) before = await this.gitBase(p);
+      if (before === undefined && !this.store.hasSeen(p)) before = await this.gitBase(p);
+      if (!this.enabled) return;
       this.baseline.delete(p);
-      if (before === after) continue;
-      if (before === undefined && after === null) continue;
+      if (before !== undefined && before === after) continue;
+      if (before === undefined && kind === 'create' && !this.store.hasSeen(p)) before = null;
       const k = after === null ? 'delete' : before === null || (before === undefined && kind === 'create') ? 'create' : 'change';
       out.push(this.store.record({ kind: k, path: p, before, after, external: true, group }));
     }
@@ -320,25 +334,33 @@ export class LocalHistoryRecorder implements vscode.Disposable {
 
   // ------------------------------------------------------------------ labels
 
-  putLabel(label: string, system = false): LhEvent {
+  putLabel(label: string, system = false): LhEvent | undefined {
+    if (!this.enabled) return undefined;
     const e = this.store.record({ kind: system ? 'system' : 'label', label });
     this.emitter.fire();
     return e;
   }
 
-  /** Writes the given states to disk (Revert), recording the result as one change group. */
-  async apply(states: { path: string; state: FileState }[], label: string) {
+  /**
+   * Writes the given states to disk (Revert), recording the result as one change group. Every target must
+   * be available and unchanged since the caller prepared it before the first byte is written.
+   */
+  async apply(targets: RestoreTarget[], label: string) {
+    // Validate everything first: a missing snapshot in the last file must not leave the others reverted.
+    const contents = new Map(targets.map(t => [t.path, restoreContent(this.store, t)]));
+    for (const t of targets) checkTarget(t, p => this.readState(p));
     this.putLabel(label, true);
     const group = this.store.newGroup();
-    for (const { path: p, state } of states) {
-      if (state === undefined) continue;
+    for (const target of targets) {
+      const p = target.path;
+      const state = target.state;
+      checkTarget(target, q => this.readState(q));
       const before = this.readState(p);
       this.markRecent(p);
       if (state === null) {
-        fs.rmSync(p, { force: true });
+        if (before !== null) await vscode.workspace.fs.delete(vscode.Uri.file(p), { useTrash: true, recursive: false });
       } else {
-        const data = this.store.getContent(state);
-        if (!data) throw new Error(translate('Content of {0} is not available', p));
+        const data = contents.get(p)!;
         fs.mkdirSync(path.dirname(p), { recursive: true });
         fs.writeFileSync(p, data);
       }
@@ -348,6 +370,8 @@ export class LocalHistoryRecorder implements vscode.Disposable {
   }
 
   dispose() {
+    clearTimeout(this.timer);
+    clearTimeout(this.baselineTimer);
     this.disposables.forEach(d => d.dispose());
   }
 }

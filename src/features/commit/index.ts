@@ -105,7 +105,7 @@ export function register(ctx: Ctx) {
       const r = ctx.repos.get(c.root)!;
       byRepo.set(r, [...(byRepo.get(r) ?? []), c.path]);
     }
-    for (const [r, paths] of byRepo) await r.batch(() => addFiles(r, paths, true));
+    for (const [r, paths] of byRepo) await r.batch(() => addFiles(r, paths));
   });
   ctx.command('ideagittool.addToGitignore', async (uri?: vscode.Uri, uris?: vscode.Uri[]) => {
     const targets = uris?.length ? uris : uri ? [uri] : vscode.window.activeTextEditor ? [vscode.window.activeTextEditor.document.uri] : [];
@@ -195,6 +195,18 @@ export function register(ctx: Ctx) {
   ctx.command('ideagittool.showStashes', () => view.reveal('stash'));
   ctx.command('ideagittool.newChangelist', () => view.newChangelist());
   ctx.command('ideagittool.importPatches', () => view.importPatches());
+  // After a partial Cherry-Pick / "Apply Selected Changes" in the log: pick the changelist of the applied files.
+  // Cancelling keeps the files where they are (in the active changelist) and is not an error.
+  ctx.command('ideagittool.assignPickedChanges', async (arg: { root: string; paths: string[] }) => {
+    if (!arg?.root || !arg.paths?.length) return;
+    await ctx.repos.ready();
+    const repo = ctx.repos.get(arg.root) ?? (await ctx.repos.open(arg.root));
+    if (!repo) return;
+    await repo.refresh();
+    view.buildState();
+    const keys = arg.paths.map(p => changeKey({ root: arg.root, path: p }));
+    await view.moveToChangelist(keys);
+  });
 
   ctx.command('ideagittool.stash', async (a?: { root?: string }) => {
     await ctx.repos.ready();
