@@ -24,7 +24,7 @@ export function register(ctx: Ctx) {
   registerAutoFetch(ctx);
 
   // Remote operations
-  c('ideagittool.push', (arg?: { root?: string; upTo?: string; branch?: string }) => r.pushCommand(ctx, normalize(arg)));
+  c('ideagittool.push', (arg?: { root?: string; upTo?: string; branch?: string; commitAndPush?: boolean }) => r.pushCommand(ctx, normalize(arg)));
   c('ideagittool.fetch', (arg?: { root?: string }) => r.fetchCommand(ctx, normalize(arg)));
   c('ideagittool.pull', (arg?: { root?: string }) => r.pullCommand(ctx, normalize(arg)));
   c('ideagittool.updateProject', (arg?: { root?: string }) => u.updateProjectCommand(ctx, normalize(arg)));

@@ -31,6 +31,9 @@ export class RelativePattern {
 }
 export const Uri = { file: (p: string) => ({ fsPath: p, path: p, scheme: 'file' }), joinPath: (u: { fsPath: string }, ...p: string[]) => ({ fsPath: [u.fsPath, ...p].join('/') }) };
 export const ProgressLocation = { Notification: 15, Window: 10 };
+/** Where a panel opens. A dialog reads `Active` before it asks for its panel. */
+export const ViewColumn = { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3, Four: 4, Five: 5, Six: 6, Seven: 7, Eight: 8, Nine: 9 };
+export const ConfigurationTarget = { Global: 1, Workspace: 2, WorkspaceFolder: 3 };
 export const commands = { executeCommand: async (): Promise<unknown> => undefined };
 export const window = { showWarningMessage: async () => undefined, createOutputChannel: () => ({ appendLine() {}, show() {} }) };
 export const l10n = {

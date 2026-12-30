@@ -605,7 +605,9 @@ export class CommitView implements vscode.WebviewViewProvider {
     // After-commit checks (IDEA "Run advanced checks after a commit is done"): the same selection, after every repository succeeded.
     await runAfterCommitChecks(included);
     if (p.push) {
-      for (const repo of committed) await vscode.commands.executeCommand('ideagittool.push', { root: repo.root });
+      // "Commit and Push" honours `push.showDialogForCommitAndPush`: the dialog can be skipped for a branch
+      // that is pushed to its own upstream. The command checks that itself before it pushes anything.
+      for (const repo of committed) await vscode.commands.executeCommand('ideagittool.push', { root: repo.root, commitAndPush: true });
     }
     return { ok: true };
   }

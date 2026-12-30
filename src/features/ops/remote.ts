@@ -54,7 +54,11 @@ function defaultRemote(repo: Repository): string | undefined {
   return repo.remotes.find(r => r.name === 'origin')?.name ?? repo.remotes[0]?.name;
 }
 
-/** `ideagittool.push {root?, upTo?, branch?}`: the Push Commits dialog. */
+/**
+ * `ideagittool.push {root?, upTo?, branch?, commitAndPush?}`: the Push Commits dialog.
+ * With `commitAndPush` (from "Commit and Push"), `push.showDialogForCommitAndPush` decides whether the
+ * dialog is shown: it is skipped when the setting is "never", or "protected" and the target is not protected.
+ */
 export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; branch?: string; commitAndPush?: boolean }) {
   await ctx.repos.ready();
   let repos: Repository[];
