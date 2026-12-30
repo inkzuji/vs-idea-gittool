@@ -21,6 +21,11 @@
       "category": "IdeaGitTool"
     },
     {
+      "command": "ideagittool.updateInfo",
+      "title": "Update Info",
+      "category": "IdeaGitTool"
+    },
+    {
       "command": "ideagittool.remotes",
       "title": "Manage Remotes\u2026",
       "category": "IdeaGitTool"
@@ -691,6 +696,11 @@
         "default": "merge",
         "description": "Update method used by Update Project."
       },
+      "ideagittool.update.showInfo": {
+        "type": "boolean",
+        "default": true,
+        "description": "Open Update Info after Update Project to review the results for each repository."
+      },
       "ideagittool.update.showDialog": {
         "type": "boolean",
         "default": true,
@@ -708,6 +718,19 @@
           "Using Shelve"
         ],
         "description": "Clean working tree using: Stash / Shelve. Local changes are saved before Update Project, Smart Checkout and Smart Merge, and restored afterwards."
+      },
+      "ideagittool.protectedBranches": {
+        "type": "string",
+        "default": "main;master",
+        "scope": "resource",
+        "description": "Prevent force pushes and rewriting published commits. Separate branch names or regular expressions with semicolons. Patterns match the full branch name without the remote prefix, for example main;release/.*."
+      },
+      "ideagittool.push.showDialogForCommitAndPush": {
+        "type": "string",
+        "enum": ["always", "protected", "never"],
+        "enumDescriptions": ["Always show the Push dialog", "Show only for protected branches", "Skip the Push dialog"],
+        "default": "always",
+        "description": "Show the Push dialog for Commit and Push. A missing upstream always requires confirmation."
       },
       "ideagittool.push.tags": {
         "type": "string",
@@ -733,6 +756,18 @@
         ],
         "default": "",
         "description": "Update method to use silently when a push is rejected. Empty: ask with the Push Rejected dialog."
+      },
+      "ideagittool.fetch.autoFetch": {
+        "type": "boolean",
+        "default": false,
+        "description": "Fetch from all remotes in the background."
+      },
+      "ideagittool.fetch.intervalMinutes": {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": 1440,
+        "default": 20,
+        "description": "Time between automatic fetches in minutes."
       },
       "ideagittool.fetch.prune": {
         "type": "boolean",

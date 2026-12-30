@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as vscode from 'vscode';
 import type { Ctx } from '../src/context';
+import { getTranslationBundle, setTranslationBundle } from '../src/shared/l10n';
 import { Repository } from '../src/git/repository';
 import { deleteBranches, DeleteTarget } from '../src/features/ops/branchDeletion';
 
@@ -85,7 +86,7 @@ test('only explicit force removes an unmerged branch; a moved branch is protecte
   options.accept = 'Delete merged local (1) and remote (0)';
   await run(local('safe'), local('topic'));
   assert.ok(!exists('safe') && exists('topic'));
-  assert.match(prompts[0], /1 unmerged commits/);
+  assert.match(prompts[0], /1 unmerged commit$/);
   options.accept = 'Force Delete All';
   options.onConfirm = () => git('branch', '-f', 'topic', 'main');
   await run(local('topic'));
@@ -147,7 +148,7 @@ test('mixed selection does not treat an upstream marked for deletion as a backup
   options.accept = 'Delete merged local (0) and remote (1)';
   await run(local('topic'), remote('topic'));
   assert.equal(prompts.length, 1);
-  assert.match(prompts[0], /unmerged commits/);
+  assert.match(prompts[0], /1 unmerged commit\n/);
   assert.ok(exists('topic'));
   assert.equal(git('-C', server, 'branch', '--list', 'topic'), '');
 });
@@ -167,4 +168,29 @@ test('same branch name in two repositories prompts once and refreshes each repos
   assert.equal(b.prompts[0], `${a.repo.name} · Local · topic\n${b.repo.name} · Local · topic`);
   assert.equal(refreshes, 2);
   assert.ok(!a.exists('topic') && !b.exists('topic'));
+});
+
+
+test('deletion translates zero, one and many unmerged commits and the complete skipped count', async t => {
+  const bundle = getTranslationBundle();
+  t.after(() => setTranslationBundle(bundle));
+  const { git, commit, run, options, local, prompts } = await fixture();
+  git('branch', 'safe');
+  git('checkout', '-qb', 'many');
+  commit();
+  git('branch', 'one');
+  commit();
+  git('checkout', '-q', 'main');
+  options.accept = '';
+  const targets = ['safe', 'one', 'many', 'missing'].map(local);
+  await run(...targets);
+  assert.ok(prompts[0].endsWith('Local · safe\nLocal · one — 1 unmerged commit\nLocal · many — 2 unmerged commits\nSkipped: 1'));
+  setTranslationBundle({
+    Local: '本地',
+    '{0} — {1} unmerged commit': '{0} — 有 {1} 个未合并提交',
+    '{0} — {1} unmerged commits': '{0} — 有 {1} 个未合并提交',
+    'Skipped: {0}': '已跳过 {0} 个',
+  });
+  await run(...targets);
+  assert.ok(prompts[1].endsWith('本地 · safe\n本地 · one — 有 1 个未合并提交\n本地 · many — 有 2 个未合并提交\n已跳过 1 个'));
 });

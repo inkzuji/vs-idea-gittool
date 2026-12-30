@@ -12,9 +12,10 @@ import { withProgress } from '../../host/ui';
 import { CancelledError, showError } from '../../host/webviewHost';
 import { Change } from '../../shared/types';
 import { commitChanges } from './changes';
-import { currentName, fetchPrune, repoFor, reportOutcome, reportRestore, RootArg, settings } from './common';
-import { updateWithSavedChanges } from './update';
-import { countCommits, fetch, push, PushSpec, pushSuccessMessage, runConflictAware, updateRepository, UpdateMethod, updateSummary } from './engine';
+import { currentName, fetchPrune, remoteOf, repoFor, reportOutcome, reportRestore, RootArg, settings } from './common';
+import { forcePushProblem } from './protection';
+import { recordUpdate, updateInfoCommand, updateWithSavedChanges } from './update';
+import { countCommits, fetch, push, PushSpec, pushSuccessMessage, runConflictAware, UpdateMethod, updateSummary } from './engine';
 
 interface PushCommit {
   hash: string;
@@ -25,16 +26,17 @@ interface PushCommit {
   date: number;
 }
 
-async function remoteBranchExists(repo: Repository, remote: string, target: string) {
+async function remoteTip(repo: Repository, remote: string, target: string) {
   const r = await repo.exec(['rev-parse', '-q', '--verify', `refs/remotes/${remote}/${target}`], { allowFailure: true, quiet: true });
-  return r.exitCode === 0;
+  return r.exitCode === 0 ? r.stdout.trim() : '';
 }
 
 /** Commits that `source` would push to remote/target. */
-export async function outgoingCommits(repo: Repository, source: string, remote: string, target: string): Promise<{ commits: PushCommit[]; isNew: boolean }> {
-  const isNew = !(await remoteBranchExists(repo, remote, target));
+export async function outgoingCommits(repo: Repository, source: string, remote: string, target: string) {
+  const tip = await remoteTip(repo, remote, target);
+  const isNew = !tip;
   const args = ['log', '--format=%H%x00%s%x00%B%x00%an%x00%ae%x00%at%x01', '-n', '1000', source];
-  if (!isNew) args.push(`^refs/remotes/${remote}/${target}`);
+  if (!isNew) args.push(`^${tip}`);
   else if (repo.refs.some(r => r.type === 'remote' && r.remote === remote)) args.push('--not', `--remotes=${remote}`);
   const r = await repo.exec(args, { allowFailure: true, quiet: true });
   const commits = r.stdout
@@ -45,7 +47,7 @@ export async function outgoingCommits(repo: Repository, source: string, remote: 
       const [hash, subject, body, author, authorEmail, at] = rec.split('\0');
       return { hash, subject, body: body.trim(), author, authorEmail, date: +at };
     });
-  return { commits, isNew };
+  return { commits, isNew, tip, forceProblem: forcePushProblem(repo, target) };
 }
 
 function defaultRemote(repo: Repository): string | undefined {
@@ -53,12 +55,19 @@ function defaultRemote(repo: Repository): string | undefined {
 }
 
 /** `ideagittool.push {root?, upTo?, branch?}`: the Push Commits dialog. */
-export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; branch?: string }) {
+export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; branch?: string; commitAndPush?: boolean }) {
   await ctx.repos.ready();
   let repos: Repository[];
   if (arg?.root) repos = [await repoFor(ctx, arg)];
   else repos = ctx.repos.repositories.filter(r => r.info.branch || r.info.headHash);
   if (repos.length === 0) throw new Error(translate('No Git repository found in the workspace.'));
+  const previews = new Map<string, string>();
+  const previewKey = (root: string, remote: string, target: string) => JSON.stringify([root, remote, target]);
+  const preview = async (repo: Repository, source: string, remote: string, target: string) => {
+    const { tip, ...out } = await outgoingCommits(repo, source, remote, target);
+    previews.set(previewKey(repo.root, remote, target), tip);
+    return out;
+  };
   const items: {
     root: string;
     name: string;
@@ -73,13 +82,14 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
     hasUpstream: boolean;
     checked: boolean;
     problem?: string;
+    forceProblem?: string;
   }[] = [];
   for (const repo of repos) {
     const branch = arg?.branch ?? repo.info.branch;
     const source = arg?.upTo ?? branch ?? 'HEAD';
     const local = branch ? repo.refs.find(r => r.type === 'local' && r.name === branch) : undefined;
     const upstream = local?.upstream;
-    const upRemote = upstream ? repo.remotes.map(r => r.name).find(n => upstream.startsWith(n + '/')) : undefined;
+    const upRemote = upstream ? remoteOf(repo, upstream) : undefined;
     const remote = upRemote ?? defaultRemote(repo);
     const target = upstream && upRemote ? upstream.slice(upRemote.length + 1) : (branch ?? 'master');
     const remoteBranches: Record<string, string[]> = {};
@@ -88,7 +98,7 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
     if (!repo.info.headHash) problem = translate('Empty repository');
     else if (!remote) problem = translate('Define remote');
     else if (!branch && !arg?.upTo) problem = translate('Cannot push (detached HEAD)');
-    const out = remote && !problem ? await outgoingCommits(repo, source, remote, target) : { commits: [], isNew: false };
+    const out = remote && !problem ? await preview(repo, source, remote, target) : { commits: [], isNew: false, forceProblem: undefined };
     items.push({
       root: repo.root,
       name: repo.name,
@@ -99,6 +109,7 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
       remotes: repo.remotes.map(r => r.name),
       remoteBranches,
       commits: out.commits,
+      forceProblem: out.forceProblem,
       isNew: out.isNew,
       hasUpstream: !!upstream,
       checked: repos.length === 1 || repo.root === arg?.root || out.commits.length > 0 || repo === ctx.repos.getForFile(vscode.window.activeTextEditor?.document.uri.fsPath ?? ''),
@@ -107,22 +118,32 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
   }
   if (repos.length > 1 && !items.some(i => i.checked)) items.forEach(i => (i.checked = true));
 
+  const item = items[0];
+  const confirmation = settings().get<string>('push.showDialogForCommitAndPush', 'always');
+  if (arg?.commitAndPush && arg.root && !arg.upTo && !arg.branch && !item.problem && item.hasUpstream && !item.isNew &&
+      (confirmation === 'never' || (confirmation === 'protected' && !item.forceProblem))) {
+    const spec = { remote: item.remote, source: item.sourceRef, target: item.target };
+    if (await matchesCurrentUpstream(repos[0], spec)) {
+      await doPush(ctx, repos[0], spec, false);
+      return;
+    }
+  }
   const title = repos.length === 1 ? translate('Push Commits to {0}', repos[0].name) : translate('Push Commits');
   const result = await showDialog<{
     repos: { root: string; remote: string; target: string; setUpstream: boolean; isNew: boolean; count: number }[];
-    force?: 'lease' | 'force';
+    force?: 'lease';
     tags: 'none' | 'all' | 'current';
     runHooks: boolean;
   }>(
     'ops.push',
-    { title, repos: items, tagsMode: settings().get('push.tags', 'none'), runHooks: settings().get('push.runHooks', true), forceAllowed: true },
+    { title, repos: items, tagsMode: settings().get('push.tags', 'none'), runHooks: settings().get('push.runHooks', true) },
     {
       title,
       handlers: {
         commits: async (p: { root: string; remote: string; target: string }) => {
           const it = items.find(i => i.root === p.root)!;
           const repo = ctx.repos.get(p.root)!;
-          return outgoingCommits(repo, it.sourceRef, p.remote, p.target);
+          return preview(repo, it.sourceRef, p.remote, p.target);
         },
         commitChanges: async (p: { root: string; hashes: string[] }) => commitChanges(ctx.repos.get(p.root)!, p.hashes),
         showDiff: async (p: { change: Change & { hash: string } }) => openChangeDiff(p.change, `${p.change.hash}^`, p.change.hash),
@@ -130,6 +151,14 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
     },
   );
   if (!result) return;
+  for (const r of result.repos) {
+    const item = items.find(i => i.root === r.root);
+    if (!item || item.problem || !item.remotes.includes(r.remote) || !previews.has(previewKey(r.root, r.remote, r.target))) {
+      throw new Error(translate('The push target has changed. Review the commits again.'));
+    }
+    const problem = result.force && forcePushProblem(ctx.repos.get(r.root)!, r.target);
+    if (problem) throw new Error(problem);
+  }
   if (result.force) {
     const targets = result.repos.map(x => `${x.remote}/${x.target}`).join(', ');
     const forcePush = translate('Force Push');
@@ -153,6 +182,8 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
         source: it.sourceRef,
         target: r.target,
         force: result.force,
+        expectedTip: previews.get(previewKey(r.root, r.remote, r.target)),
+        upTo: !!arg?.upTo,
         tags: result.tags === 'none' ? undefined : result.tags,
         noVerify: !result.runHooks,
         setUpstream: r.setUpstream && !arg?.upTo,
@@ -162,8 +193,19 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
   }
 }
 
+/** Verify the live checkout and tracking configuration, including remotes with slashes in their names. */
+export async function matchesCurrentUpstream(repo: Repository, spec: PushSpec): Promise<boolean> {
+  const branch = repo.info.branch;
+  if (!branch || spec.upTo || (spec.source !== branch && spec.source !== `refs/heads/${branch}`) || repo.info.upstream !== `${spec.remote}/${spec.target}`) return false;
+  const ref = `refs/heads/${branch}`;
+  const fmt = '%(refname)%00%(HEAD)%00%(upstream:remotename)%00%(upstream:remoteref)';
+  const current = await repo.execText(['for-each-ref', `--format=${fmt}`, ref], { quiet: true });
+  return current.trim() === [ref, '*', spec.remote, `refs/heads/${spec.target}`].join('\0');
+}
+
 /** Pushes with progress, handles a rejected push with the "Push Rejected" dialog, then notifies. */
 export async function doPush(ctx: Ctx, repo: Repository, spec: PushSpec, isNew: boolean, retried = false): Promise<boolean> {
+  const canUpdate = !spec.force && !retried && await matchesCurrentUpstream(repo, spec);
   const count = isNew ? 0 : await countCommits(repo, `refs/remotes/${spec.remote}/${spec.target}..${spec.source}`);
   const res = await withProgress(
     translate('Pushing…'),
@@ -178,7 +220,7 @@ export async function doPush(ctx: Ctx, repo: Repository, spec: PushSpec, isNew: 
     void vscode.window.showInformationMessage(translate('Push successful: {0}', msg));
     return true;
   }
-  if (res.needsUpdate && !spec.force && !retried && repo.info.branch) {
+  if (res.needsUpdate && canUpdate && await matchesCurrentUpstream(repo, spec)) {
     const remembered = settings().get<string>('push.autoUpdateOnRejected', '');
     let method: UpdateMethod | undefined = remembered === 'merge' || remembered === 'rebase' ? remembered : undefined;
     if (!method) {
@@ -192,13 +234,20 @@ export async function doPush(ctx: Ctx, repo: Repository, spec: PushSpec, isNew: 
       method = choice.button as UpdateMethod;
       if (choice.remember) await settings().update('push.autoUpdateOnRejected', method, vscode.ConfigurationTarget.Global);
     }
-    const up = await withProgress(translate('Updating…'), (progress, token) => updateWithSavedChanges(repo, method!, { progress, token }));
+    // Only the branch that was pushed, tracking the pushed upstream, is updated (updateRepository skips otherwise).
+    const expected = { branch: repo.info.branch!, upstream: `${spec.remote}/${spec.target}` };
+    const up = await withProgress(translate('Updating…'), (progress, token) => updateWithSavedChanges(repo, method!, { progress, token, expected }));
+    if (up.outcome.kind === 'skipped') {
+      void vscode.window.showWarningMessage(translate('Push rejected. The current branch was not updated.'));
+      return false;
+    }
     if (up.outcome.kind !== 'success') {
-      await reportOutcome(repo, up.outcome as never, { operation: 'update', failedTitle: translate('Push was rejected, and update failed with an error') });
+      await reportOutcome(repo, up.outcome, { operation: 'update', failedTitle: translate('Push was rejected, and update failed with an error') });
       await reportRestore(repo, up.saver, 'update', up.restore, up.savedChangesKept ?? false);
       return false;
     }
     await reportRestore(repo, up.saver, 'update', up.restore, up.savedChangesKept ?? false);
+    if (up.savedChangesKept || (up.restore && up.restore.kind !== 'success') || !(await matchesCurrentUpstream(repo, spec))) return false;
     return doPush(ctx, repo, spec, isNew, true);
   }
   if (res.rejected) {
@@ -282,15 +331,21 @@ export async function pull(repo: Repository, remote: string, branch: string, opt
   if (outcome.kind === 'success' && before) {
     const after = (await repo.execText(['rev-parse', 'HEAD'], { quiet: true })).trim();
     const commits = await countCommits(repo, `${before}..${after}`);
+    if (commits > 0) recordUpdate(repo, 'updated', commits, before, after, translate('Pull {0}/{1}', remote, branch));
     if (commits === 0) {
       void vscode.window.showInformationMessage(translate('All files are up-to-date'));
       return;
     }
     const files = (await repo.execText(['diff', '--name-only', before, after], { quiet: true })).split('\n').filter(Boolean).length;
+    if (settings().get('update.showInfo', true)) {
+      void updateInfoCommand();
+      return;
+    }
     const a = await vscode.window.showInformationMessage(translate('Project updated: {0}', updateSummary(files, commits)), translate('View Commits'));
     if (a) void vscode.commands.executeCommand('ideagittool.compareRefs', { root: repo.root, ref: after, with: before });
     return;
   }
+  if (outcome.kind !== 'success') recordUpdate(repo, 'failed', 0, before, repo.info.headHash, outcome.kind === 'error' ? outcome.error.message : translate('Update stopped with conflicts'));
   await reportOutcome(repo, outcome, { operation: 'pull', failedTitle: translate('Pull failed') });
 }
 

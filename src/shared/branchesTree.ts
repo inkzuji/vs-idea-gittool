@@ -68,6 +68,11 @@ export interface TreeOptions {
   expanded: Record<string, boolean>;
 }
 
+/** A detached HEAD has no shared branch, even if the same commit is checked out elsewhere. */
+export function branchesDiverged(repos: readonly Pick<BranchesRepo, 'branch'>[]) {
+  return repos.length > 1 && repos.some(r => !r.branch || r.branch !== repos[0].branch);
+}
+
 /** Builds the visible rows. */
 export function buildBranchRows(state: BranchesState, o: TreeOptions): BranchRow[] {
   const rows: BranchRow[] = [];
@@ -160,9 +165,9 @@ export function buildBranchRows(state: BranchesState, o: TreeOptions): BranchRow
       const recent = repo.recent.map(n => locals.find(l => l.name === n)).filter((r): r is BranchRef => !!r);
       section('Recent', `${scopePrefix}recent`, depth, d => addRefs(recent, `${scopePrefix}recent`, d, root));
     }
-    section('Local', `${scopePrefix}local`, depth, d => addRefs(locals, `${scopePrefix}local`, d, root));
+    section(root ? 'Local' : 'Common Local Branches', `${scopePrefix}local`, depth, d => addRefs(locals, `${scopePrefix}local`, d, root));
     const remotes = repo.refs.filter(r => r.type === 'remote');
-    section('Remote', `${scopePrefix}remote`, depth, d => {
+    section(root ? 'Remote' : 'Common Remote Branches', `${scopePrefix}remote`, depth, d => {
       let n = 0;
       const byRemote = new Map<string, BranchRef[]>();
       for (const r of remotes) {
@@ -188,7 +193,7 @@ export function buildBranchRows(state: BranchesState, o: TreeOptions): BranchRow
     });
     if (s.showTags) {
       const tags = repo.refs.filter(r => r.type === 'tag');
-      section('Tags', `${scopePrefix}tags`, depth, d => addRefs(tags, `${scopePrefix}tags`, d, root));
+      section(root ? 'Tags' : 'Common Tags', `${scopePrefix}tags`, depth, d => addRefs(tags, `${scopePrefix}tags`, d, root));
     }
   };
 
@@ -202,7 +207,7 @@ export function buildBranchRows(state: BranchesState, o: TreeOptions): BranchRow
     for (const repo of repos) {
       const id = `${repo.root}|repo`;
       const expanded = isOpen(id, false);
-      rows.push({ kind: 'repo', id, label: repo.name, hint: repo.branch, depth: 0, expanded });
+      rows.push({ kind: 'repo', id, label: repo.name, hint: repo.branch ?? repo.headHash?.slice(0, 8), depth: 0, expanded });
       const at = rows.length;
       repoSections(repo, repo.root, 1, `${repo.root}|`, true);
       if (!expanded) rows.splice(at);
@@ -211,7 +216,7 @@ export function buildBranchRows(state: BranchesState, o: TreeOptions): BranchRow
     for (const repo of repos) {
       const id = `${repo.root}|repo`;
       const expanded = isOpen(id, true);
-      rows.push({ kind: 'repo', id, label: repo.name, hint: repo.branch, depth: 0, expanded });
+      rows.push({ kind: 'repo', id, label: repo.name, hint: repo.branch ?? repo.headHash?.slice(0, 8), depth: 0, expanded });
       const at = rows.length;
       repoSections(repo, repo.root, 1, `${repo.root}|`, true);
       if (!expanded) rows.splice(at);

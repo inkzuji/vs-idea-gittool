@@ -34,6 +34,8 @@ export interface PushRepo {
   checked: boolean;
   /** Reason the repository cannot be pushed (empty repository, detached HEAD without target). */
   problem?: string;
+  forceProblem?: string;
+  loading?: boolean;
 }
 
 export interface PushProps {
@@ -41,7 +43,6 @@ export interface PushProps {
   repos: PushRepo[];
   tagsMode: 'none' | 'all' | 'current';
   runHooks: boolean;
-  forceAllowed: boolean;
 }
 
 registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
@@ -107,16 +108,24 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
 
   const changeTarget = async (r: PushRepo, remote: string, target: string) => {
     setEditing(null);
-    update(r.root, { remote, target });
-    const res = await call<{ commits: PushCommit[]; isNew: boolean }>('commits', { root: r.root, remote, target, source: r.source });
-    update(r.root, { remote, target, commits: res.commits, isNew: res.isNew });
+    if (r.loading) return;
+    update(r.root, { loading: true });
+    setError(undefined);
+    try {
+      const res = await call<{ commits: PushCommit[]; isNew: boolean; forceProblem?: string }>('commits', { root: r.root, remote, target });
+      update(r.root, { remote, target, commits: res.commits, isNew: res.isNew, forceProblem: res.forceProblem, loading: false });
+    } catch (e) {
+      update(r.root, { loading: false });
+      setError(String(e));
+    }
   };
 
   const totalCommits = repos.filter(r => r.checked || !multi).reduce((s, r) => s + r.commits.length, 0);
-  const canPush = repos.some(r => (r.checked || !multi) && !r.problem && (r.commits.length > 0 || r.isNew || pushTags));
+  const forceProblem = repos.find(r => (r.checked || !multi) && !r.problem && r.forceProblem)?.forceProblem;
+  const canPush = !editing && !repos.some(r => r.loading) && repos.some(r => (r.checked || !multi) && !r.problem && (r.commits.length > 0 || r.isNew || pushTags));
 
-  const doPush = async (force?: 'lease' | 'force') => {
-    if (busy) return;
+  const doPush = async (force?: 'lease') => {
+    if (busy || !canPush || (force && forceProblem)) return;
     setBusy(true);
     const err = await submit({
       repos: repos.filter(r => (r.checked || !multi) && !r.problem).map(r => ({ root: r.root, remote: r.remote, target: r.target, source: r.source, setUpstream: !r.hasUpstream, isNew: r.isNew, count: r.commits.length })),
@@ -169,7 +178,7 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
       buttons={
         <>
           <Button onClick={cancel}>{t('Cancel')}</Button>
-          {props.forceAllowed ? (
+          {!forceProblem ? (
             <SplitButton
               primary
               onClick={() => doPush()}
@@ -244,6 +253,8 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
                         <span class="editable" onMouseDown={e => e.stopPropagation()} onClick={() => setEditing({ root: r.root, what: 'target' })}>
                           {r.target}
                         </span>
+                        {r.loading && <span class="secondary">{t('Loading…')}</span>}
+                        {r.forceProblem && <span class="push-tag" data-tip={r.forceProblem}>{t('Protected')}</span>}
                         {r.isNew && <span class="push-tag" style={{ marginLeft: '6px' }}>{r.hasUpstream ? t('New') : t('New & Upstream')}</span>}
                       </>
                     )}

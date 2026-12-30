@@ -5,6 +5,7 @@ import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
 import { GitError } from '../../git/exec';
 import { Repository } from '../../git/repository';
+import { forcePushProblem } from './protection';
 
 /**
  * Git operations used by the ops feature. This module does not show UI: it returns results that
@@ -236,7 +237,10 @@ export interface PushSpec {
   source: string;
   /** Target branch name on the remote (without refs/heads/). */
   target: string;
-  force?: 'lease' | 'force';
+  force?: 'lease';
+  upTo?: boolean;
+  /** Remote tip seen in the preview, or the empty string for a new branch. */
+  expectedTip?: string;
   tags?: 'all' | 'current';
   noVerify?: boolean;
   setUpstream?: boolean;
@@ -273,14 +277,19 @@ export function parsePushPorcelain(stdout: string): PushRefResult[] {
 
 export async function push(repo: Repository, spec: PushSpec, opts: RunOptions = {}): Promise<PushOutcome> {
   const args = ['push', '--porcelain', '--progress'];
-  if (spec.force === 'lease') args.push('--force-with-lease');
-  else if (spec.force === 'force') args.push('--force');
+  const invalid = isValidBranchName(spec.target);
+  if (invalid) throw new Error(invalid);
+  if (spec.force) {
+    const problem = forcePushProblem(repo, spec.target);
+    if (problem) throw new Error(problem);
+    args.push(spec.expectedTip === undefined ? '--force-with-lease' : `--force-with-lease=refs/heads/${spec.target}:${spec.expectedTip}`);
+  }
   if (spec.tags === 'all') args.push('--tags');
   else if (spec.tags === 'current') args.push('--follow-tags');
   if (spec.noVerify) args.push('--no-verify');
   if (spec.setUpstream) args.push('--set-upstream');
   const src = spec.source.startsWith('refs/') || /^[0-9a-f]{40}$/.test(spec.source) ? spec.source : `refs/heads/${spec.source}`;
-  args.push(spec.remote, `${src}:refs/heads/${spec.target}`);
+  args.push('--', spec.remote, `${src}:refs/heads/${spec.target}`);
   const r = await repo.exec(args, {
     allowFailure: true,
     token: opts.token,
@@ -346,7 +355,33 @@ export interface UpdateResult {
   /** The saved changes are still in the stash / shelf (the update stopped, or restoring failed). */
   savedChangesKept?: boolean;
   /** The tracked branch was force-pushed: its previous position is not an ancestor of the fetched one. */
-  forcePushed?: { upstream: string; oldHash: string; newHash: string };
+  forcePushed?: ForcePushedInfo;
+}
+
+/**
+ * A force-pushed tracked branch as detected by `updateRepository`: `oldHash` is the remote-tracking ref
+ * before the fetch. The local commits to restore are the ones after `oldHash`, not after the new tip
+ * (commits the remote withdrew must not be applied again).
+ */
+export interface ForcePushedInfo {
+  /** Current branch at detection time. */
+  branch: string;
+  upstream: string;
+  oldHash: string;
+  newHash: string;
+}
+
+export interface UpdateOptions extends FetchOptions {
+  saver?: ChangesSaver;
+  /**
+   * Asked when the tracked branch was force-pushed, before any merge / rebase (IntelliJ shows the
+   * "Update Force-Pushed Branch" dialog instead of updating). Return true to recover the branch with
+   * `updateForcePushedBranch`; the update is then skipped and `forcePushed` describes what was detected.
+   * Without a callback the regular update runs as before.
+   */
+  onForcePushed?: (info: ForcePushedInfo) => Promise<boolean>;
+  /** Only update this branch when it still tracks this upstream; otherwise skip with reason 'branch changed'. */
+  expected?: { branch: string; upstream: string };
 }
 
 /**
@@ -354,12 +389,15 @@ export interface UpdateResult {
  * With a `saver`, local changes are saved before the update and restored after it, like IntelliJ's
  * GitUpdateProcess; without one, they are kept with `--autostash`.
  */
-export async function updateRepository(repo: Repository, method: UpdateMethod, opts: FetchOptions & { saver?: ChangesSaver } = {}): Promise<UpdateResult> {
+export async function updateRepository(repo: Repository, method: UpdateMethod, opts: UpdateOptions = {}): Promise<UpdateResult> {
   const upstream = await repo.exec(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], { allowFailure: true, quiet: true });
   const branch = await repo.exec(['symbolic-ref', '-q', '--short', 'HEAD'], { allowFailure: true, quiet: true });
   if (branch.exitCode !== 0) return { outcome: { kind: 'skipped', output: '', reason: 'detached HEAD' }, commits: 0, files: 0 };
   if (upstream.exitCode !== 0) return { outcome: { kind: 'skipped', output: '', reason: 'no tracked branch' }, commits: 0, files: 0 };
   const up = upstream.stdout.trim();
+  if (opts.expected && (opts.expected.branch !== branch.stdout.trim() || opts.expected.upstream !== up)) {
+    return { outcome: { kind: 'skipped', output: '', reason: 'branch changed' }, commits: 0, files: 0 };
+  }
   const upBefore = await revParse(repo, up);
   const remoteName = await repo.getConfig(`branch.${branch.stdout.trim()}.remote`);
   if (remoteName && remoteName !== '.') {
@@ -368,9 +406,15 @@ export async function updateRepository(repo: Repository, method: UpdateMethod, o
     if (!f.ok) return { outcome: { kind: 'error', output: f.output, error: f.error! }, commits: 0, files: 0 };
   }
   const upAfter = await revParse(repo, up);
-  const forcePushed =
-    upBefore && upAfter && upBefore !== upAfter && !(await isAncestor(repo, upBefore, upAfter)) ? { upstream: up, oldHash: upBefore, newHash: upAfter } : undefined;
+  const forcePushed: ForcePushedInfo | undefined =
+    upBefore && upAfter && upBefore !== upAfter && !(await isAncestor(repo, upBefore, upAfter))
+      ? { branch: branch.stdout.trim(), upstream: up, oldHash: upBefore, newHash: upAfter }
+      : undefined;
   const before = (await revParse(repo, 'HEAD'))!;
+  if (forcePushed && opts.onForcePushed && (await opts.onForcePushed(forcePushed))) {
+    // The branch is recovered from the state recorded here (updateForcePushedBranch), not updated.
+    return { outcome: { kind: 'skipped', output: '', reason: 'force-pushed branch' }, commits: 0, files: 0, before, after: before, forcePushed };
+  }
   const incoming = await countCommits(repo, `HEAD..${up}`);
   if (incoming === 0) return { outcome: { kind: 'success', output: '' }, commits: 0, files: 0, before, after: before, forcePushed };
   let saved = false;
@@ -417,36 +461,58 @@ export interface ForcePushedUpdateResult {
   update?: UpdateResult;
   cherryPick?: OperationOutcome;
   restore?: OperationOutcome;
+  /** Number of local commits that were (to be) cherry-picked onto the fetched tip. */
+  localCommits?: number;
 }
 
 /**
  * IntelliJ's "Update Force-Pushed Branch" (GitForcePushedBranchUpdateExecutor): back up the current branch,
  * hard-reset it to the fetched tracked branch and cherry-pick the local commits again. With merge commits
  * among the local commits a regular update is done instead.
+ *
+ * `forcePushed` is the detection of `updateRepository` on this repository: the local commits are the ones
+ * after the tracked branch's position *before* the fetch, so commits the remote withdrew are not applied
+ * again, and the operation stops when the current branch changed in the meantime. Without it (the command
+ * on its own) the fetched tip is taken as the base and the remote is fetched first.
  */
-export async function updateForcePushedBranch(repo: Repository, opts: FetchOptions & { saver?: ChangesSaver; method?: UpdateMethod } = {}): Promise<ForcePushedUpdateResult> {
+export async function updateForcePushedBranch(
+  repo: Repository,
+  opts: UpdateOptions & { method?: UpdateMethod; forcePushed?: ForcePushedInfo } = {},
+): Promise<ForcePushedUpdateResult> {
   const branch = (await repo.exec(['symbolic-ref', '-q', '--short', 'HEAD'], { allowFailure: true, quiet: true })).stdout.trim();
   const upstream = await repo.exec(['rev-parse', '--abbrev-ref', '--symbolic-full-name', '@{upstream}'], { allowFailure: true, quiet: true });
   if (!branch || upstream.exitCode !== 0) return { result: 'nothing' };
   const up = upstream.stdout.trim();
   const remote = await repo.getConfig(`branch.${branch}.remote`);
   if (!remote || remote === '.') return { result: 'nothing' };
-  // Local commits relative to the tracked branch as it was known before fetching.
-  const log = await repo.execText(['log', '--format=%H %P', `${up}..${branch}`], { quiet: true, allowFailure: true });
+  const detected = opts.forcePushed;
+  if (detected && (detected.branch !== branch || detected.upstream !== up)) {
+    return {
+      result: 'error',
+      error: new GitError(translate('The current branch of {0} changed since {1} was detected as force-pushed. Nothing was updated.', repo.name, detected.upstream), [], 1, '', ''),
+    };
+  }
+  // Local commits relative to the tracked branch as it was known before the force push was fetched.
+  const base = detected?.oldHash ?? up;
+  const log = await repo.execText(['log', '--format=%H %P', `${base}..${branch}`], { quiet: true, allowFailure: true });
   const local = log
     .split('\n')
     .filter(Boolean)
     .map(l => l.split(' '));
   if (local.some(c => c.length > 2)) {
-    return { result: 'regular', update: await updateRepository(repo, opts.method ?? 'merge', opts) };
+    const { onForcePushed: _ignored, ...rest } = opts;
+    return { result: 'regular', localCommits: local.length, update: await updateRepository(repo, opts.method ?? 'merge', rest) };
   }
   const backup = local.length ? `${branch}-${randomId()}` : undefined;
   if (backup) await repo.exec(['branch', backup, 'HEAD']);
-  opts.progress?.(translate('Fetching {0}…', remote));
-  const f = await fetch(repo, remote, opts);
-  if (!f.ok) {
-    if (backup) await repo.exec(['branch', '-D', backup], { allowFailure: true });
-    return { result: 'error', error: f.error };
+  // The detection has just fetched the remote; its tip is what the branch is reset to.
+  if (!detected) {
+    opts.progress?.(translate('Fetching {0}…', remote));
+    const f = await fetch(repo, remote, opts);
+    if (!f.ok) {
+      if (backup) await repo.exec(['branch', '-D', backup], { allowFailure: true });
+      return { result: 'error', error: f.error };
+    }
   }
   let saved = false;
   if (opts.saver) {
@@ -466,11 +532,11 @@ export async function updateForcePushedBranch(repo: Repository, opts: FetchOptio
   if (local.length) {
     opts.progress?.(translate('Cherry-picking local commits…'));
     cherryPick = await runConflictAware(repo, ['cherry-pick', ...local.map(c => c[0]).reverse()], opts);
-    if (cherryPick.kind !== 'success') return { result: 'incomplete', backup, cherryPick };
+    if (cherryPick.kind !== 'success') return { result: 'incomplete', backup, cherryPick, localCommits: local.length };
     await repo.exec(['branch', '-D', backup!], { allowFailure: true });
   }
   const restore = saved ? await opts.saver!.restore(repo) : undefined;
-  return { result: 'success', cherryPick, restore };
+  return { result: 'success', cherryPick, restore, localCommits: local.length };
 }
 
 /**
@@ -491,7 +557,15 @@ export async function resetToRemoteBranch(repo: Repository, opts: FetchOptions &
   }
   const before = await revParse(repo, 'HEAD');
   const outcome = await checkout(repo, up, { newBranch: branch, overwrite: true, force: opts.force, ...opts });
-  if (outcome.kind === 'success') await repo.exec(['branch', '--set-upstream-to', up, branch], { allowFailure: true, quiet: true });
+  if (outcome.kind === 'success') {
+    const args = ['branch', '--set-upstream-to', up, branch];
+    const result = await repo.exec(args, { allowFailure: true });
+    if (result.exitCode !== 0) {
+      const output = translate('Checked out {0}, but could not set its upstream to {1}. {2}', branch, up, result.stderr.trim() || result.stdout.trim());
+      const error = new GitError(output, args, result.exitCode, result.stdout, result.stderr);
+      return { outcome: { kind: 'error', output, error }, before, after: await revParse(repo, 'HEAD') };
+    }
+  }
   return { outcome, before, after: await revParse(repo, 'HEAD') };
 }
 
@@ -686,16 +760,113 @@ export async function loadRebaseCommits(repo: Repository, base: string | undefin
 }
 
 /**
+ * Checks an interactive rebase plan against the commits of the range (todo order, oldest first).
+ * With merge commits in the history the rebase runs with `--rebase-merges` and git's todo is only
+ * edited in place, so the order of the commits cannot change and a squash / fixup folds into the
+ * commit before it in git's todo: `fixup C` after `pick B` folds C into B, not into the commit it
+ * was moved next to. `commits` must be in git's todo order (see `rebaseTodoOrder`); when it is not
+ * known, pass `allowSquash` false. Returns the reason why the plan cannot be run, undefined when it can.
+ */
+export function rebasePlanProblem(entries: RebaseEntry[], commits: { hash: string }[], rebaseMerges: boolean, allowSquash = true): string | undefined {
+  for (let i = 0; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.action !== 'squash' && e.action !== 'fixup') continue;
+    // Squash / fixup folds into the previous kept commit; dropped commits in between are fine.
+    if (entries.slice(0, i).every(x => x.action === 'drop')) return translate('Cannot squash or fixup the first commit');
+    if (rebaseMerges && !allowSquash) return translate('Cannot squash or fixup commits: the history contains merge commits and their rebase order could not be read');
+  }
+  if (!rebaseMerges) return undefined;
+  const order = commits.map(c => c.hash);
+  // Plans built by rewordCommit / dropCommits / squashCommits also list the merge commits; git rebases those itself.
+  const planned = entries.filter(e => order.includes(e.hash)).map(e => e.hash);
+  if (planned.length !== order.length || planned.some((h, i) => h !== order[i])) {
+    return translate('Cannot reorder commits: the history contains merge commits, which are rebased in place');
+  }
+  return undefined;
+}
+
+/**
+ * The order git itself replays the commits of a `--rebase-merges` rebase in (the `pick` lines of its todo,
+ * abbreviated hashes): it differs from `git log --topo-order` around merge commits, and a fixup folds into
+ * the commit before it *in this order*. git is asked for its todo with a sequence editor that only copies the
+ * file and fails, which stops the rebase before anything happens (no state is left behind). Undefined when the
+ * todo could not be read (for example with local changes, which git refuses to rebase).
+ */
+export async function rebaseTodoOrder(repo: Repository, baseArgs: string[], extraArgs: string[] = []): Promise<string[] | undefined> {
+  const dir = tempDir('ideagittool-todo-');
+  const file = path.join(dir, 'todo');
+  const script = path.join(dir, 'dump-todo.js');
+  fs.writeFileSync(script, `const fs = require('fs');\nfs.writeFileSync(${JSON.stringify(file)}, fs.readFileSync(process.argv[process.argv.length - 1]));\nprocess.exit(1);\n`);
+  const node = process.execPath.replace(/\\/g, '/');
+  await repo.exec(['rebase', '-i', '--rebase-merges', ...extraArgs, ...baseArgs], {
+    allowFailure: true,
+    quiet: true,
+    env: { GIT_SEQUENCE_EDITOR: `"${node}" "${script.replace(/\\/g, '/')}"`, GIT_EDITOR: ':' },
+  });
+  if (!fs.existsSync(file)) return undefined;
+  return fs
+    .readFileSync(file, 'utf8')
+    .split('\n')
+    .map(l => /^(?:pick|p) ([0-9a-f]+)/.exec(l))
+    .filter(Boolean)
+    .map(m => m![1]);
+}
+
+export type RebaseCommit = Awaited<ReturnType<typeof loadRebaseCommits>>[number];
+
+/** The commits a `--rebase-merges` rebase edits (`commits`, without the merges git replays itself) and whether `commits` is in git's own todo order. */
+export interface RebasePlan {
+  commits: RebaseCommit[];
+  /** Merge commits of the range (listed in plans built by reword / drop / squash; never edited). */
+  merges: RebaseCommit[];
+  todoOrder: boolean;
+}
+
+/**
+ * The non-merge commits of `base..HEAD` in the order a `--rebase-merges` rebase replays them (git's todo,
+ * falling back to `git log --topo-order` with `todoOrder` false: squash / fixup must then be refused, since
+ * a fixup folds into the commit before it in git's order).
+ */
+export async function rebaseMergePlan(repo: Repository, base: string | undefined, opts: { baseArgs?: string[]; extraArgs?: string[] } = {}): Promise<RebasePlan> {
+  const all = await loadRebaseCommits(repo, base);
+  const commits = all.filter(c => c.parents.length <= 1);
+  const merges = all.filter(c => c.parents.length > 1);
+  const baseArgs = opts.baseArgs ?? [base ?? '--root'];
+  const order = await rebaseTodoOrder(repo, baseArgs, opts.extraArgs);
+  if (!order) return { commits, merges, todoOrder: false };
+  const byPrefix = (h: string) => commits.find(c => c.hash.startsWith(h));
+  const sorted = order.map(byPrefix);
+  if (sorted.length !== commits.length || sorted.some(c => !c)) return { commits, merges, todoOrder: false };
+  return { commits: sorted.map(c => c!), merges, todoOrder: true };
+}
+
+/** `rebasePlanProblem` for a `--rebase-merges` rebase of `base..HEAD`, checking against git's own replay order. */
+export async function rebaseProblem(
+  repo: Repository,
+  base: string | undefined,
+  entries: RebaseEntry[],
+  opts: { baseArgs?: string[]; extraArgs?: string[]; plan?: RebasePlan } = {},
+): Promise<string | undefined> {
+  const plan = opts.plan ?? (await rebaseMergePlan(repo, base, opts));
+  return rebasePlanProblem(entries, plan.commits, true, plan.todoOrder);
+}
+
+/**
  * Runs an interactive rebase onto `base` (or --root) with the given entries (oldest first). The whole todo is
  * replaced, so pass every commit of the range. With `rebaseMerges`, git's todo is edited in place instead
- * (order changes are ignored then).
+ * (`--rebase-merges`): only the actions change, so the plan must keep the commit order
+ * (`rebasePlanProblem` rejects anything else instead of silently ignoring it).
  */
 export async function interactiveRebase(
   repo: Repository,
   base: string | undefined,
   entries: RebaseEntry[],
-  opts: RunOptions & { rebaseMerges?: boolean; autostash?: boolean; extraArgs?: string[]; baseArgs?: string[] } = {},
+  opts: RunOptions & { rebaseMerges?: boolean; autostash?: boolean; extraArgs?: string[]; baseArgs?: string[]; plan?: RebasePlan } = {},
 ): Promise<OperationOutcome> {
+  if (opts.rebaseMerges) {
+    const problem = await rebaseProblem(repo, base, entries, opts);
+    if (problem) throw new Error(problem);
+  }
   const dir = tempDir();
   const todo = path.join(dir, 'todo');
   let seq: { command: string; env: Record<string, string> };
@@ -710,7 +881,8 @@ export async function interactiveRebase(
         fs.writeFileSync(f, e.message);
         exec = `exec git commit --amend --allow-empty --no-verify -F ${shellQuote(f)}`;
       }
-      map[e.hash] = { action: e.action === 'reword' ? 'pick' : e.action === 'squash' ? 'fixup' : e.action, exec };
+      const action = e.action ?? 'pick';
+      map[e.hash] = { action: action === 'reword' ? 'pick' : action === 'squash' ? 'fixup' : action, exec };
     }
     fs.writeFileSync(todo, JSON.stringify(map));
     seq = sequenceEditorCommand(todo, dir, 'transform');
@@ -732,16 +904,29 @@ export async function rebaseBaseFor(repo: Repository, oldest: string): Promise<s
   return p.exitCode === 0 ? p.stdout.trim() : undefined;
 }
 
-/** Commits from base..HEAD as pick entries; fails when some selected commit is not in the range. */
-async function entriesFrom(repo: Repository, oldest: string): Promise<{ base: string | undefined; entries: RebaseEntry[]; bodies: Map<string, string>; hasMerges: boolean }> {
+/**
+ * Commits from base..HEAD as pick entries; fails when some selected commit is not in the range.
+ * With merge commits the non-merge commits come in git's replay order (`rebaseMergePlan`), so that
+ * "the commit before" is the same as in git's todo, followed by the merge commits git keeps itself.
+ */
+async function entriesFrom(repo: Repository, oldest: string): Promise<{ base: string | undefined; entries: RebaseEntry[]; commits: RebaseCommit[]; bodies: Map<string, string>; hasMerges: boolean; plan?: RebasePlan }> {
   const base = await rebaseBaseFor(repo, oldest);
-  const commits = await loadRebaseCommits(repo, base);
+  const plan = await rebaseMergePlan(repo, base);
+  const commits = plan.merges.length ? [...plan.commits, ...plan.merges] : plan.commits;
   return {
     base,
     entries: commits.map(c => ({ hash: c.hash, subject: c.subject, action: 'pick' as RebaseAction })),
+    commits,
     bodies: new Map(commits.map(c => [c.hash, c.body])),
-    hasMerges: commits.some(c => c.parents.length > 1),
+    hasMerges: plan.merges.length > 0,
+    plan: plan.merges.length ? plan : undefined,
   };
+}
+
+/** Merge commits are rebased by git itself (`--rebase-merges`), they cannot be reworded, dropped or squashed here. */
+function ensureNoMergeSelected(commits: { hash: string; parents: string[] }[], hashes: string[], action: string) {
+  const merge = commits.find(c => c.parents.length > 1 && hashes.includes(c.hash));
+  if (merge) throw new Error(translate('Cannot {0} the merge commit {1}: merge commits are kept as they are when the history contains merges', action, merge.hash.slice(0, 8)));
 }
 
 /** Oldest of the given commits (the one that is an ancestor of the others). */
@@ -772,33 +957,45 @@ export async function rewordCommit(repo: Repository, hash: string, message: stri
   if (full === head) {
     return runConflictAware(repo, ['commit', '--amend', '--only', '--allow-empty', '--no-verify', '-m', message], opts);
   }
-  const { base, entries, hasMerges } = await entriesFrom(repo, full);
+  const { base, entries, commits, hasMerges, plan } = await entriesFrom(repo, full);
+  ensureNoMergeSelected(commits, [full], 'reword');
   for (const e of entries) if (e.hash === full) e.message = message;
-  return interactiveRebase(repo, base, entries, { ...opts, rebaseMerges: hasMerges });
+  return interactiveRebase(repo, base, entries, { ...opts, rebaseMerges: hasMerges, plan });
 }
 
 export async function dropCommits(repo: Repository, hashes: string[], opts: RunOptions = {}): Promise<OperationOutcome> {
   const full = await Promise.all(hashes.map(async h => (await revParse(repo, h)) ?? h));
   const oldest = await oldestOf(repo, full);
-  const { base, entries, hasMerges } = await entriesFrom(repo, oldest);
+  const { base, entries, commits, hasMerges, plan } = await entriesFrom(repo, oldest);
+  ensureNoMergeSelected(commits, full, 'drop');
   for (const e of entries) if (full.includes(e.hash)) e.action = 'drop';
-  return interactiveRebase(repo, base, entries, { ...opts, rebaseMerges: hasMerges });
+  return interactiveRebase(repo, base, entries, { ...opts, rebaseMerges: hasMerges, plan });
 }
 
 /** Squashes the commits into the oldest one, with a new message. */
 export async function squashCommits(repo: Repository, hashes: string[], message: string, opts: RunOptions = {}): Promise<OperationOutcome> {
   const full = await Promise.all(hashes.map(async h => (await revParse(repo, h)) ?? h));
   const oldest = await oldestOf(repo, full);
-  const { base, entries, hasMerges } = await entriesFrom(repo, oldest);
+  const { base, entries, commits, hasMerges, plan } = await entriesFrom(repo, oldest);
+  ensureNoMergeSelected(commits, full, 'squash');
   const selected = entries.filter(e => full.includes(e.hash));
   const rest = entries.filter(e => !full.includes(e.hash));
+  if (hasMerges && selected.length > 1) {
+    // With --rebase-merges the todo is edited in place: commits cannot be moved next to each other,
+    // so only adjacent commits can be squashed (a fixup folds into the commit right before it).
+    const first = entries.indexOf(selected[0]);
+    const last = entries.indexOf(selected[selected.length - 1]);
+    if (entries.slice(first, last + 1).some(e => !full.includes(e.hash))) {
+      throw new Error(translate('Cannot squash non-adjacent commits: the history contains merge commits, which are rebased in place'));
+    }
+  }
   // Move the selected commits together at the position of the oldest one.
   const idx = entries.findIndex(e => e.hash === oldest);
   const before = entries.slice(0, idx).filter(e => !full.includes(e.hash));
   const after = rest.filter(e => !before.includes(e));
   const group = selected.map((e, i) => ({ ...e, action: (i === 0 ? 'pick' : 'fixup') as RebaseAction }));
   group[group.length - 1].message = message;
-  return interactiveRebase(repo, base, [...before, ...group, ...after], { ...opts, rebaseMerges: hasMerges });
+  return interactiveRebase(repo, base, [...before, ...group, ...after], { ...opts, rebaseMerges: hasMerges, plan });
 }
 
 /**

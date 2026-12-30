@@ -15,11 +15,11 @@ export interface RootArg {
 /** Resolves the repository of a command argument (`{root}`, a URI, or the picker). */
 export async function repoFor(ctx: Ctx, arg?: RootArg | vscode.Uri | unknown, placeHolder?: string): Promise<Repository> {
   await ctx.repos.ready();
-  if (arg instanceof vscode.Uri) {
-    const r = ctx.repos.getForFile(arg.fsPath);
-    if (r) return r;
-  } else if (arg && typeof arg === 'object' && 'root' in arg && typeof (arg as RootArg).root === 'string') {
+  if (arg && typeof arg === 'object' && 'root' in arg && typeof (arg as RootArg).root === 'string') {
     const r = ctx.repos.get((arg as RootArg).root!) ?? (await ctx.repos.open((arg as RootArg).root!));
+    if (r) return r;
+  } else if (arg instanceof vscode.Uri) {
+    const r = ctx.repos.getForFile(arg.fsPath);
     if (r) return r;
   } else if (arg && typeof arg === 'object' && 'rootUri' in arg) {
     // SourceControl argument from the SCM view.
@@ -50,7 +50,7 @@ export async function reportOutcome(
   outcome: OperationOutcome,
   texts: { operation: string; success?: string; successTitle?: string; failedTitle?: string; noCommit?: boolean },
 ): Promise<boolean> {
-  await repo.refresh();
+  // The operation owns its batch. Only conflict resolution needs to read subsequent changes.
   const name = texts.operation;
   const opName = operationName(name);
   switch (outcome.kind) {

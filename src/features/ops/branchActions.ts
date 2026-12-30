@@ -64,6 +64,8 @@ export interface RefActionOptions {
   otherWorktree?: boolean;
   /** Synchronous branch control: the actions run in every repository. */
   sync?: boolean;
+  /** Target labels of a synchronous action ("repo · branch"), shown with the menu so the user sees where it runs. */
+  targets?: string[];
   mac?: boolean;
 }
 

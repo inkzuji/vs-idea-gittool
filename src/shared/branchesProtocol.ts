@@ -35,6 +35,7 @@ export interface BranchesRepo {
   name: string;
   /** Current branch, undefined when HEAD is detached. */
   branch?: string;
+  headHash?: string;
   operation: BranchOperation;
   /** Recently checked out local branches, newest first (without the current one). */
   recent: string[];
@@ -69,6 +70,10 @@ export interface BranchesState {
 /** Address of a ref in a request from the tab. `root` is omitted for refs of the synchronous (common) section. */
 export interface RefAddress {
   root?: string;
+  /** Common rows carry the exact selection displayed when the menu opened. */
+  targets?: BranchTarget[];
   name: string;
   type: BranchRefKind;
 }
+
+export type BranchTarget = Pick<BranchesRepo, 'root' | 'branch' | 'headHash'>;

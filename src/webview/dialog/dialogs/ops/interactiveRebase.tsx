@@ -30,9 +30,13 @@ interface Entry {
 
 export interface InteractiveRebaseProps {
   root: string;
-  /** Commits in todo order (oldest first). */
+  /** Commits in todo order (oldest first), without the merge commits (git rebases those itself). */
   commits: RebaseCommit[];
   base?: string;
+  /** The history contains merge commits: the rebase runs with --rebase-merges and edits git's todo in place, so the order is fixed and only adjacent commits can be squashed. */
+  rebaseMerges?: boolean;
+  /** git's replay order could not be read: squash / fixup would not know which commit it folds into. */
+  fixedOrder?: boolean;
 }
 
 const ACTIONS: { id: Action; label: string; key: string; icon?: string; tip: string }[] = [
@@ -66,6 +70,14 @@ registerDialog<InteractiveRebaseProps>('ops.interactiveRebase', ({ props, submit
   const [error, setError] = useState<string>();
   const tableRef = useRef<HTMLDivElement>(null);
   const display = [...entries].reverse();
+  // With merge commits in the history the todo is edited in place (--rebase-merges): moving commits is
+  // ignored by git and a fixup folds into the commit before it, so both are refused with the reason.
+  const fixedOrder = !!props.rebaseMerges;
+  const noSquash = !!props.fixedOrder;
+  const orderReason = t('Commit order is fixed: the history contains merge commits, which are rebased in place');
+  const squashReason = noSquash
+    ? t('Cannot squash or fixup: the rebase order of the merge commits could not be read')
+    : t('Only adjacent commits can be squashed: the history contains merge commits, which are rebased in place');
 
   const change = (next: Entry[]) => {
     setEntries(next);
@@ -79,6 +91,10 @@ registerDialog<InteractiveRebaseProps>('ops.interactiveRebase', ({ props, submit
     if (!idx.length) return;
     let next = entries.map(e => ({ ...e }));
     if (action === 'squash' || action === 'fixup') {
+      if (noSquash) {
+        setError(squashReason);
+        return;
+      }
       if (idx.length === 1) {
         // Squash into the previous (older) commit.
         const i = idx[0];
@@ -96,6 +112,10 @@ registerDialog<InteractiveRebaseProps>('ops.interactiveRebase', ({ props, submit
         }
       } else {
         // Combine the selected commits into the oldest one.
+        if (fixedOrder && idx.some((i, k) => k > 0 && i !== idx[k - 1] + 1)) {
+          setError(squashReason);
+          return;
+        }
         const [first, ...rest] = idx;
         const moved = rest.map(i => ({ ...next[i], action }));
         next = next.filter((_, i) => !rest.includes(i));
@@ -131,6 +151,10 @@ registerDialog<InteractiveRebaseProps>('ops.interactiveRebase', ({ props, submit
 
   const move = (dir: -1 | 1) => {
     // dir is in display terms: -1 = up (newer), which is +1 in todo order.
+    if (fixedOrder) {
+      setError(orderReason);
+      return;
+    }
     const idx = selectedIdx();
     if (!idx.length) return;
     const todoDir = -dir;
@@ -220,10 +244,22 @@ registerDialog<InteractiveRebaseProps>('ops.interactiveRebase', ({ props, submit
     } else cancel();
   };
 
+  // With a fixed order, squash / fixup of several commits needs a run of adjacent selected commits.
+  const nonAdjacentSelection = () => {
+    const idx = selectedIdx();
+    return idx.length > 1 && idx.some((i, k) => k > 0 && i !== idx[k - 1] + 1);
+  };
+
   const contextMenu = (e: MouseEvent) =>
     showMenu(
       [
-        ...ACTIONS.map(a => ({ label: a.label, shortcut: a.key, icon: a.icon, action: () => setAction(a.id) })),
+        ...ACTIONS.map(a => ({
+          label: a.label,
+          shortcut: a.key,
+          icon: a.icon,
+          disabled: (a.id === 'squash' || a.id === 'fixup') && (noSquash || (fixedOrder && nonAdjacentSelection())),
+          action: () => setAction(a.id),
+        })),
         { separator: true as const },
         { label: t('View Git Commands'), action: () => showCommands() },
       ],
@@ -265,10 +301,22 @@ registerDialog<InteractiveRebaseProps>('ops.interactiveRebase', ({ props, submit
         <Split persistKey="irebase" initial={620}>
           <div style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
             <div class="irebase-toolbar">
-              <button class="action-button" data-tip={t('Move Up')} data-shortcut="Alt+Up" onClick={() => move(-1)}>
+              <button
+                class="action-button"
+                data-tip={fixedOrder ? orderReason : t('Move Up')}
+                data-shortcut="Alt+Up"
+                disabled={fixedOrder}
+                onClick={() => move(-1)}
+              >
                 <Icon name="general/moveUp" />
               </button>
-              <button class="action-button" data-tip={t('Move Down')} data-shortcut="Alt+Down" onClick={() => move(1)}>
+              <button
+                class="action-button"
+                data-tip={fixedOrder ? orderReason : t('Move Down')}
+                data-shortcut="Alt+Down"
+                disabled={fixedOrder}
+                onClick={() => move(1)}
+              >
                 <Icon name="general/moveDown" />
               </button>
               <button class="action-button" data-tip={t('Pick')} data-shortcut="Alt+P" onClick={() => setAction('pick')}>
@@ -282,17 +330,25 @@ registerDialog<InteractiveRebaseProps>('ops.interactiveRebase', ({ props, submit
                 {t('Reword')}
               </button>
               <span class="btn-split">
-                <button class="toolbar-button-text" data-tip={t('Squash')} data-shortcut="Alt+S" onClick={() => setAction('squash')}>
+                <button
+                  class="toolbar-button-text"
+                  data-tip={noSquash || (fixedOrder && nonAdjacentSelection()) ? squashReason : t('Squash')}
+                  data-shortcut="Alt+S"
+                  disabled={noSquash || (fixedOrder && nonAdjacentSelection())}
+                  onClick={() => setAction('squash')}
+                >
                   {t('Squash')}
                 </button>
                 <button
                   class="toolbar-button-text"
                   style={{ padding: '0 2px' }}
+                  disabled={noSquash || (fixedOrder && nonAdjacentSelection())}
                   onClick={e => showMenu([{ label: t('Fixup'), shortcut: 'Alt+F', action: () => setAction('fixup') }], anchorBelow(e.currentTarget as Element))}
                 >
                   <Icon name="general/chevronDown" size={12} />
                 </button>
               </span>
+              {fixedOrder && <span class="secondary" style={{ marginLeft: '8px', fontSize: '11px' }}>{t('Merge commits are kept: the order of the commits cannot be changed')}</span>}
               <button class="toolbar-button-text" data-tip={t('Drop')} data-shortcut="Alt+D" onClick={() => setAction('drop')}>
                 {t('Drop')}
               </button>

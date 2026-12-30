@@ -1,7 +1,7 @@
 import { ComponentChildren } from 'preact';
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import { ActionItem, BranchesState, BranchRef, RefAddress } from '../../shared/branchesProtocol';
-import { BranchRow, buildBranchRows } from '../../shared/branchesTree';
+import { BranchRow, branchesDiverged, buildBranchRows } from '../../shared/branchesTree';
 import { ActionButton } from '../lib/components';
 import { Icon } from '../lib/icons';
 import { isMac } from '../lib/keys';
@@ -46,6 +46,9 @@ const ROW_LABELS: Record<string, string> = {
   Local: t('Local'),
   Remote: t('Remote'),
   Tags: t('Tags'),
+  'Common Local Branches': t('Common Local Branches'),
+  'Common Remote Branches': t('Common Remote Branches'),
+  'Common Tags': t('Common Tags'),
   'Nothing found': t('Nothing found'),
   'Branch not found': t('Branch not found'),
 };
@@ -55,10 +58,6 @@ function refIcon(ref: BranchRef) {
   if (ref.current) return ref.favorite ? 'dvcs/currentBranchFavoriteLabel' : 'dvcs/currentBranchLabel';
   if (ref.favorite) return 'nodes/star';
   return 'general/vcs';
-}
-
-function address(r: Extract<BranchRow, { kind: 'branch' }>): RefAddress {
-  return { root: r.root, name: r.ref.name, type: r.ref.type };
 }
 
 /**
@@ -158,8 +157,14 @@ export function BranchesTab({ visible, focusToken }: { visible: boolean; focusTo
     persist('branches.expanded', next);
   };
 
+  const targets = state?.sync ? state.repos.map(({ root, branch, headHash }) => ({ root, branch, headHash })) : undefined;
+  const targetLabels = state?.repos.map(r => `${r.name} · ${r.branch ?? r.headHash?.slice(0, 8) ?? 'HEAD'}`) ?? [];
+  const address = (r: Extract<BranchRow, { kind: 'branch' }>): RefAddress => ({
+    root: r.root, targets: r.root ? undefined : targets, name: r.ref.name, type: r.ref.type,
+  });
+
   const runAction = (item: ActionItem) => {
-    if (item.action) send('branches.runTop', { action: item.action });
+    if (item.action) send('branches.runTop', { action: item.action, targets });
   };
 
   const openRefMenu = async (r: Extract<BranchRow, { kind: 'branch' }>, anchor: Anchor) => {
@@ -171,7 +176,7 @@ export function BranchesTab({ visible, focusToken }: { visible: boolean; focusTo
         ? { separator: true }
         : { label: it.label, icon: it.icon, shortcut: it.shortcut, action: () => send('branches.runRef', { ...addr, action: it.action }) },
     );
-    showMenu(entries, anchor, { onClose: () => listRef.current?.focus() });
+    showMenu(entries, anchor, { title: addr.targets ? targetLabels.join(' / ') : undefined, onClose: () => listRef.current?.focus() });
   };
 
   const rowAnchor = (id: string): Anchor => {
@@ -336,6 +341,12 @@ export function BranchesTab({ visible, focusToken }: { visible: boolean; focusTo
           ]}
         />
       </div>
+      {state.sync && branchesDiverged(state.repos) && (
+        <div class="banner warning" role="status" data-tip={targetLabels.join('\n')}>
+          <span>{t('Branches have diverged')}</span>
+          <span class="branches-label">{targetLabels.join(' / ')}</span>
+        </div>
+      )}
       <div class="branches-header-sep" />
       <div class="branches-list" ref={listRef} tabIndex={0} onScroll={e => setScrollTop((e.currentTarget as HTMLElement).scrollTop)}>
         <div style={{ height: `${offsets[rows.length]}px`, position: 'relative' }}>

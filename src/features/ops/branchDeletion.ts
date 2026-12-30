@@ -97,11 +97,15 @@ async function confirmDeletion(items: Branch[], errors: string[]) {
   const unsafe = items.filter(b => b.unmerged);
   const safe = items.filter(b => !b.unmerged);
   const repos = [...new Set(items.map(b => b.repo))];
-  const list = items.map(b => label(b, repos.length > 1 ? repositoryLabel(b.repo, repos) : '') + (b.unmerged ? ` — ${translate('{0} unmerged commits', b.unmerged)}` : ''));
+  const list = items.map(b => {
+    const name = label(b, repos.length > 1 ? repositoryLabel(b.repo, repos) : '');
+    if (!b.unmerged) return name;
+    return b.unmerged === 1 ? translate('{0} — {1} unmerged commit', name, b.unmerged) : translate('{0} — {1} unmerged commits', name, b.unmerged);
+  });
   const remote = items.filter(b => b.type === 'remote').length;
   const summary = translate('Delete branches? Local: {0}, remote: {1}', items.length - remote, remote);
   const lines = [...list];
-  if (errors.length) lines.push(`${translate('Skipped')}: ${errors.length}`);
+  if (errors.length) lines.push(translate('Skipped: {0}', errors.length));
   const detail = [
     remote && translate('Remote deletion affects other collaborators.'),
     unsafe.length && translate('Force deletion may discard unmerged commits.'),
@@ -154,8 +158,8 @@ async function restore(items: Branch[]) {
   if (errors.length) {
     getOutputChannel().appendLine(errors.join('\n'));
     getOutputChannel().show(true);
-    void vscode.window.showWarningMessage(translate('Restore failed for {0} branches.', errors.length));
-  } else void vscode.window.showInformationMessage(translate('Restored {0} local branches.', items.length));
+    void vscode.window.showWarningMessage(errors.length === 1 ? translate('Restore failed for {0} branch.', errors.length) : translate('Restore failed for {0} branches.', errors.length));
+  } else void vscode.window.showInformationMessage(items.length === 1 ? translate('Restored {0} local branch.', items.length) : translate('Restored {0} local branches.', items.length));
 }
 
 export async function deleteBranches(ctx: Ctx, targets: DeleteTarget[]) {

@@ -4,12 +4,12 @@ import { translate } from '../../shared/l10n';
 import { Ctx } from '../../context';
 import { Repository } from '../../git/repository';
 import { withProgress } from '../../host/ui';
-import { BranchesRepo, BranchesState, BranchRef, RefAddress } from '../../shared/branchesProtocol';
+import { BranchesRepo, BranchesState, BranchRef, BranchTarget, RefAddress } from '../../shared/branchesProtocol';
 import { displayUpstream } from '../../shared/branchesTree';
 import { Ref } from '../../shared/types';
 import { topActionModel } from './branchActions';
 import { newBranchCommand, recentBranches, refActionsFor, runRefAction, syncControl } from './branches';
-import { activeRepo, fetchPrune, settings } from './common';
+import { fetchPrune, settings } from './common';
 import { fetch } from './engine';
 
 const MAC = process.platform === 'darwin';
@@ -42,7 +42,7 @@ export class BranchesTab implements vscode.Disposable {
       'branches.ready': () => this.state(),
       'branches.refActions': (p: RefAddress) => this.refActions(p),
       'branches.runRef': (p: RefAddress & { action: string }) => this.runRef(p),
-      'branches.runTop': (p: { action: string }) => this.runTop(p.action),
+      'branches.runTop': (p: { action: string; targets?: BranchTarget[] }) => this.runTop(p.action, p.targets),
       'branches.toggleFavorite': (p: RefAddress) => this.toggleFavorite(p),
       'branches.fetch': () => this.fetchAll(),
       'branches.setSetting': (p: { key: string; value: boolean }) => this.setSetting(p.key, p.value),
@@ -78,6 +78,7 @@ export class BranchesTab implements vscode.Disposable {
         root: r.root,
         name: repositoryLabel(r, repos),
         branch: r.info.branch,
+        headHash: r.info.headHash,
         operation: r.detectOperation(),
         recent: await recentBranches(r),
         refs: r.refs.filter(x => x.type !== 'HEAD' && x.type !== 'stash').map(toBranchRef),
@@ -120,20 +121,29 @@ export class BranchesTab implements vscode.Disposable {
     };
   }
 
-  /** Repository and ref of a request; refs of the common (synchronous) section resolve in the first repository. */
+  private commonRoots(targets?: BranchTarget[]) {
+    const repos = this.ctx.repos.repositories;
+    if (!syncControl(this.ctx) || !targets || targets.length !== repos.length || repos.some((repo, i) => {
+      const target = targets[i];
+      return target?.root !== repo.root || target.branch !== repo.info.branch || target.headHash !== repo.info.headHash;
+    })) throw new Error(translate('Branch changed. Refresh and retry.'));
+    return repos.map(r => r.root);
+  }
+
+  /** Common rows must still exist in exactly the displayed repositories. */
   private resolve(p: RefAddress): { repo: Repository; ref: Ref; roots?: string[] } {
     const repos = this.ctx.repos.repositories;
-    const repo = p.root ? this.ctx.repos.get(p.root) : repos[0];
+    const roots = p.root === undefined ? this.commonRoots(p.targets) : undefined;
+    const repo = roots ? repos[0] : p.root && this.ctx.repos.get(p.root);
     if (!repo) throw new Error(translate('The repository is not available any more'));
     const ref = repo.refs.find(r => r.name === p.name && r.type === p.type);
-    if (!ref) throw new Error(p.type === 'tag' ? translate('Tag {0} not found', p.name) : translate('Branch {0} not found', p.name));
-    return { repo, ref, roots: p.root ? undefined : repos.map(r => r.root) };
+    if (!ref || (roots && repos.some(r => !r.refs.some(x => x.fullName === ref.fullName)))) throw new Error(p.type === 'tag' ? translate('Tag {0} not found', p.name) : translate('Branch {0} not found', p.name));
+    return { repo, ref, roots };
   }
 
   private async refActions(p: RefAddress) {
     const { repo, ref, roots } = this.resolve(p);
-    const current = roots ? roots.every(root => this.ctx.repos.get(root)?.info.branch === ref.name) : ref.current;
-    return refActionsFor(repo, { ...ref, current: ref.type === 'local' && current }, { sync: !!roots, mac: MAC });
+    return refActionsFor(repo, ref, { repos: roots ? this.ctx.repos.repositories : undefined, mac: MAC });
   }
 
   private async runRef(p: RefAddress & { action: string }) {
@@ -141,14 +151,12 @@ export class BranchesTab implements vscode.Disposable {
     await runRefAction(this.ctx, repo, ref, p.action, roots);
   }
 
-  private async runTop(action: string) {
-    const repo = activeRepo(this.ctx);
-    const sync = syncControl(this.ctx);
+  private async runTop(action: string, targets?: BranchTarget[]) {
     switch (action) {
       case 'ideagittool.createBranch':
-        return sync ? newBranchCommand(this.ctx, { roots: this.ctx.repos.repositories.map(r => r.root) }) : newBranchCommand(this.ctx, repo ? { root: repo.root } : undefined);
+        return newBranchCommand(this.ctx, targets ? { roots: this.commonRoots(targets) } : undefined);
       case 'ideagittool.checkoutTagOrRevision':
-        return vscode.commands.executeCommand(action, repo ? { root: repo.root } : undefined);
+        return vscode.commands.executeCommand(action);
       case 'ideagittool.abortOperation':
       case 'ideagittool.continueOperation':
       case 'ideagittool.skipCommit': {

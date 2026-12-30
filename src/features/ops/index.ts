@@ -1,12 +1,12 @@
 import * as vscode from 'vscode';
 import { Ctx } from '../../context';
 import * as b from './branches';
-import { repoFor } from './common';
+import { activeRepo, repoFor } from './common';
 import * as h from './history';
 import { registerMainMenu } from './mainMenu';
 import * as r from './remote';
 import { BranchesTab } from './branchesTab';
-import { activeRepo } from './common';
+import { registerAutoFetch } from './autoFetch';
 import * as u from './update';
 import * as w from './worktrees';
 
@@ -21,13 +21,15 @@ export function register(ctx: Ctx) {
   const c = ctx.command.bind(ctx);
 
   registerMainMenu(ctx, () => activeRepo(ctx));
+  registerAutoFetch(ctx);
 
   // Remote operations
   c('ideagittool.push', (arg?: { root?: string; upTo?: string; branch?: string }) => r.pushCommand(ctx, normalize(arg)));
   c('ideagittool.fetch', (arg?: { root?: string }) => r.fetchCommand(ctx, normalize(arg)));
   c('ideagittool.pull', (arg?: { root?: string }) => r.pullCommand(ctx, normalize(arg)));
   c('ideagittool.updateProject', (arg?: { root?: string }) => u.updateProjectCommand(ctx, normalize(arg)));
-  c('ideagittool.updateForcePushedBranch', (arg?: { root?: string }) => u.updateForcePushedBranchCommand(ctx, normalize(arg)));
+  c('ideagittool.updateInfo', () => u.updateInfoCommand(ctx));
+  c('ideagittool.updateForcePushedBranch', (arg?: { root?: string; forcePushed?: u.ForcePushedInfo }) => u.updateForcePushedBranchCommand(ctx, normalize(arg)));
   c('ideagittool.resetToRemoteBranch', (arg?: { root?: string }) => u.resetToRemoteCommand(ctx, normalize(arg)));
   c('ideagittool.remotes', (arg?: { root?: string }) => r.remotesCommand(ctx, normalize(arg)));
   c('ideagittool.clone', () => r.cloneCommand(ctx));
@@ -36,7 +38,7 @@ export function register(ctx: Ctx) {
 
   // Branches
   c('ideagittool.branches', () => ctx.commitView?.reveal('branches'));
-  c('ideagittool.checkoutTagOrRevision', async (arg?: { root?: string }) => b.checkoutTagOrRevision(ctx, await repoFor(ctx, normalize(arg) ?? (activeRepo(ctx) ? { root: activeRepo(ctx)!.root } : undefined))));
+  c('ideagittool.checkoutTagOrRevision', async (arg?: { root?: string }) => b.checkoutTagOrRevision(ctx, await repoFor(ctx, normalize(arg))));
   c('ideagittool.createBranch', (arg?: { root?: string; roots?: string[]; startPoint?: string }) => b.newBranchCommand(ctx, normalize(arg)));
   c('ideagittool.branch.checkout', (arg: b.BranchArg) => b.checkoutRef(ctx, arg));
   c('ideagittool.branch.newBranchFrom', (arg: b.BranchArg) => b.newBranchFrom(ctx, arg));

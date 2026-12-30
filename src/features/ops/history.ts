@@ -18,12 +18,13 @@ import {
   fixupInto,
   interactiveRebase,
   isAncestor,
-  loadRebaseCommits,
   nonInteractiveEnv,
   OperationOutcome,
   prettySquash,
   RebaseEntry,
   rebaseBaseFor,
+  rebaseMergePlan,
+  rebasePlanProblem,
   revParse,
   rewordCommit,
   runConflictAware,
@@ -154,19 +155,27 @@ export async function squashCommand(ctx: Ctx, arg: CommitsArg) {
 
 /** Opens the Rebasing Commits dialog for base..HEAD and runs the rebase. */
 async function runInteractiveDialog(ctx: Ctx, repo: Repository, base: string | undefined, opts: { baseArgs?: string[]; extraArgs?: string[] } = {}) {
-  const commits = await loadRebaseCommits(repo, base);
-  if (commits.length === 0) {
+  const plan = await rebaseMergePlan(repo, base, opts);
+  if (plan.commits.length === 0 && plan.merges.length === 0) {
     void vscode.window.showInformationMessage(
       translate("Git Rebase: There are no commits to rebase because the current branch is directly below the base branch, or they point to the same commit (the 'noop' situation)."),
     );
     return;
   }
-  const hasMerges = commits.some(c => c.parents.length > 1);
+  const hasMerges = plan.merges.length > 0;
+  // Merge commits are rebased by git (--rebase-merges); the dialog edits the other commits in git's replay
+  // order, so "the commit before" is the same one a squash / fixup folds into.
   const res = await showDialog<{ entries: RebaseEntry[] }>(
     'ops.interactiveRebase',
-    { root: repo.root, commits: commits.filter(c => c.parents.length <= 1), base },
+    { root: repo.root, commits: plan.commits, base, rebaseMerges: hasMerges, fixedOrder: hasMerges && !plan.todoOrder },
     {
       title: translate('Rebasing Commits'),
+      // Keep the dialog open with the reason when the plan cannot be carried out (instead of a rebase
+      // that silently ignores parts of it).
+      validate: ({ entries }: { entries: RebaseEntry[] }) => {
+        const problem = entries?.length ? rebasePlanProblem(entries, plan.commits, hasMerges, plan.todoOrder) : translate('Select at least one commit to rebase');
+        return problem ?? true;
+      },
       handlers: {
         commitChanges: (p: { hashes: string[] }) => commitChanges(repo, p.hashes),
         showDiff: (p: { change: Change; hash: string }) => openChangeDiff(p.change, `${p.hash}^`, p.hash),
@@ -175,7 +184,7 @@ async function runInteractiveDialog(ctx: Ctx, repo: Repository, base: string | u
   );
   if (!res) return;
   const old = repo.info.headHash;
-  const outcome = await withProgress(translate('Rebasing…'), () => repo.batch(() => interactiveRebase(repo, base, res.entries, { rebaseMerges: hasMerges, ...opts })), { location: 'window' });
+  const outcome = await withProgress(translate('Rebasing…'), () => repo.batch(() => interactiveRebase(repo, base, res.entries, { rebaseMerges: hasMerges, plan, ...opts })), { location: 'window' });
   if (await reportOutcome(repo, outcome, { operation: 'rebase', failedTitle: translate('Rebase failed') })) await notifyWithUndo(repo, translate('Rebase successful: Rebased {0}', currentName(repo)), old);
 }
 
@@ -542,7 +551,10 @@ export async function createPatchCommand(ctx: Ctx, arg?: RootArg & { hashes?: st
       args.push('diff', '--binary', ...(res.reverse ? ['-R'] : []), first.exitCode === 0 ? first.stdout.trim() : '4b825dc642cb6eb9a060e54bf8d69288fbee4904', sorted[sorted.length - 1]);
     }
   } else args.push('diff', 'HEAD', '--binary', ...(res.reverse ? ['-R'] : []));
-  if (paths?.length) args.push('--', ...paths);
+  if (paths?.length) {
+    args.unshift('--literal-pathspecs');
+    args.push('--', ...paths);
+  }
   const patch = await repo.execText(args, { quiet: true });
   if (res.clipboard) {
     await vscode.env.clipboard.writeText(patch);
