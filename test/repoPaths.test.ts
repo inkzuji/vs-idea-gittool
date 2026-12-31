@@ -101,3 +101,23 @@ test('external Local History events skip Git-ignored files reported with alterna
 
   assert.deepEqual(recorder.store.events.map(event => event.path), [normPath(source)]);
 });
+
+test('a watcher alias retains the initial content of a deleted staged file', async t => {
+  const source = path.join(aliasRepo, 'src', 'pending.ts');
+  fs.writeFileSync(source, 'saved before startup');
+  gitIn('add', 'src/pending.ts');
+  const { repos } = await openedThroughAlias();
+  t.mock.method(LocalHistoryRecorder.prototype as unknown as { hook(): void }, 'hook', () => {});
+  const recorder = new LocalHistoryRecorder({
+    repos, extension: { globalStorageUri: { fsPath: path.join(base, 'alias-storage') } },
+  } as Ctx);
+  t.after(() => recorder.dispose());
+  recorder['takeBaseline']();
+  fs.renameSync(source, path.join(base, 'pending.ts'));
+  recorder['queueStart'] = Date.now() + 1;
+  recorder['queue'].set(normPath(source), 'delete');
+  await recorder['flush']();
+  const event = recorder.store.events.find(e => e.path === normPath(source));
+  assert.ok(event?.before);
+  assert.equal(event.kind, 'delete');
+});

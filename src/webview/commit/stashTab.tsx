@@ -42,7 +42,7 @@ export function StashTab({ state }: { state: CommitViewState }) {
     return () => {
       cancelled = true;
     };
-  }, [selectedStash?.hash]);
+  }, [selectedStash?.hash, selectedStash?.root]);
 
   const nodes = useMemo(() => {
     const make = (s: StashInfo): TreeNode<NodeData> => ({
@@ -77,6 +77,8 @@ export function StashTab({ state }: { state: CommitViewState }) {
   useEffect(() => setFileExpanded(new Set(allGroupKeys(fileNodes))), [fileNodes]);
 
   const stashMenu = (s: StashInfo | undefined): MenuEntry[] => [
+    { label: t('Preview Diff'), checked: state.settings.stashPreview, action: () => send('setSettings', { stashPreview: !state.settings.stashPreview }) },
+    { label: t('Compare with Parent Commit'), checked: state.settings.stashCompareParent, action: () => send('setSettings', { stashCompareParent: !state.settings.stashCompareParent }) },
     { label: t('Pop'), disabled: !s, action: () => s && send('stashApply', { root: s.root, ref: s.ref, pop: true }) },
     { label: t('Apply'), disabled: !s, action: () => s && send('stashApply', { root: s.root, ref: s.ref, pop: false }) },
     { label: t('Unstash…'), disabled: !s, action: () => s && send('unstashAs', { root: s.root, ref: s.ref }) },
@@ -106,7 +108,17 @@ export function StashTab({ state }: { state: CommitViewState }) {
     );
   };
 
-  return (
+  const preview = files?.find(f => fileSelection.has('f/' + f.path)) ?? files?.[0];
+  const [patch, setPatch] = useState('');
+  useEffect(() => {
+    setPatch('');
+    if (!preview || !state.settings.stashPreview) return;
+    let current = true;
+    call<string>('stashPreview', preview).then(value => { if (current) setPatch(value); }, e => { if (current) setPatch(String(e)); });
+    return () => { current = false; };
+  }, [preview, state.settings.stashPreview, state.settings.stashCompareParent]);
+
+  const tree = (
     <Split vertical persistKey="stash-split" initial={180} min={60}>
       <Tree<NodeData>
         class="changes-tree"
@@ -150,6 +162,15 @@ export function StashTab({ state }: { state: CommitViewState }) {
           </Button>
         </div>
       </div>
+    </Split>
+  );
+  if (!state.settings.stashPreview) return tree;
+  return (
+    <Split vertical persistKey="stash-preview" initial={340} min={90}>
+      {tree}
+      <pre style={{ overflow: 'auto', margin: 0, height: '100%' }}>
+        {patch ? patch.split('\n').map(line => <div style={{ background: line.startsWith('+') ? 'var(--vscode-diffEditor-insertedTextBackground)' : line.startsWith('-') ? 'var(--vscode-diffEditor-removedTextBackground)' : undefined }}>{line || ' '}</div>) : t('No differences')}
+      </pre>
     </Split>
   );
 }

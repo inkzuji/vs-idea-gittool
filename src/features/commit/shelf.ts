@@ -42,18 +42,91 @@ export class Shelf {
   private readonly emitter = new vscode.EventEmitter<void>();
   readonly onDidChange = this.emitter.event;
 
-  constructor(storage: vscode.Uri) {
+  private failure?: Error;
+  private indexText?: string;
+
+  constructor(storage: vscode.Uri, custom = false) {
     this.dir = path.join(storage.fsPath, 'shelf');
-    fs.mkdirSync(this.dir, { recursive: true });
     try {
-      this.items = JSON.parse(fs.readFileSync(path.join(this.dir, 'shelf.json'), 'utf8'));
-    } catch {
-      this.items = [];
+      // Do not recreate a missing mount point under a saved custom path.
+      if (custom) fs.accessSync(storage.fsPath, fs.constants.R_OK | fs.constants.W_OK);
+      fs.mkdirSync(this.dir, { recursive: true });
+      fs.accessSync(this.dir, fs.constants.R_OK | fs.constants.W_OK);
+      const entries = fs.readdirSync(this.dir);
+      if (!entries.includes('shelf.json') && !entries.some(name => name.endsWith('.patch'))) return;
+      const index = path.join(this.dir, 'shelf.json');
+      fs.accessSync(index, fs.constants.R_OK | fs.constants.W_OK);
+      this.indexText = fs.readFileSync(index, 'utf8');
+      const items: StoredShelf[] = JSON.parse(this.indexText);
+      if (!Array.isArray(items) || items.some(item => !item || typeof item.id !== 'string' || !/^[\w-]+$/.test(item.id)
+        || typeof item.root !== 'string' || typeof item.name !== 'string' || !Number.isFinite(item.date)
+        || !Array.isArray(item.files) || item.files.some(f => !f || typeof f.path !== 'string' || typeof f.status !== 'string'))
+        || new Set(items.map(item => item.id)).size !== items.length) {
+        throw new Error(translate('Invalid shelf index'));
+      }
+      this.items = items;
+    } catch (error) {
+      this.failure = new Error(translate('Shelf unavailable at {0}. Choose Change Shelf Location… to reconnect or select another folder. {1}', this.dir, String(error)));
     }
   }
 
+  get error() {
+    return this.failure;
+  }
+
+  private checkStorage() {
+    if (this.failure) throw this.failure;
+    const index = path.join(this.dir, 'shelf.json');
+    if (this.indexText === undefined ? fs.existsSync(index) : fs.readFileSync(index, 'utf8') !== this.indexText) {
+      throw new Error(translate('The shelf index changed. Reload the window before continuing.'));
+    }
+  }
+
+  /** Keep the old directory as a fallback. Publish the copied index only after verifying every patch. */
+  async relocate(storage: vscode.Uri, persist: (path: string) => Thenable<void>) {
+    const next = path.join(storage.fsPath, 'shelf');
+    if (this.failure) {
+      // Reconnect without migrating an unreadable source or writing an empty index over the destination.
+      const recovered = new Shelf(storage, true);
+      if (recovered.error) throw recovered.error;
+      await persist(storage.fsPath);
+      this.dir = next;
+      this.items = recovered.items;
+      this.indexText = recovered.indexText;
+      this.failure = undefined;
+      this.emitter.fire();
+      return;
+    }
+    if (next === this.dir) return;
+    this.checkStorage();
+    const index = JSON.stringify(this.items, null, 1);
+    const patches = this.items.map(item => {
+      const patch = this.readPatch(item.id);
+      checkedSections(patch, item.files);
+      return { file: path.join(next, path.basename(this.patchFile(item.id))), patch };
+    });
+    fs.mkdirSync(next, { recursive: true });
+    const destination = path.join(next, 'shelf.json');
+    if (fs.existsSync(destination) && fs.readFileSync(destination, 'utf8') !== index) {
+      throw new Error(translate('The destination contains a different shelf. Choose an empty folder.'));
+    }
+    const write = (file: string, contents: string) => {
+      if (!fs.existsSync(file)) fs.writeFileSync(file, contents, { flag: 'wx' });
+      if (fs.readFileSync(file, 'utf8') !== contents) throw new Error(translate('The destination contains a different shelf. Choose an empty folder.'));
+    };
+    for (const { file, patch } of patches) write(file, patch);
+    write(destination, index);
+    await persist(storage.fsPath);
+    this.dir = next;
+    this.indexText = index;
+    this.emitter.fire();
+  }
+
   private save() {
-    fs.writeFileSync(path.join(this.dir, 'shelf.json'), JSON.stringify(this.items, null, 1));
+    this.checkStorage();
+    const text = JSON.stringify(this.items, null, 1);
+    fs.writeFileSync(path.join(this.dir, 'shelf.json'), text, { flag: this.indexText === undefined ? 'wx' : 'w' });
+    this.indexText = text;
     this.emitter.fire();
   }
 
@@ -93,11 +166,12 @@ export class Shelf {
 
   /** Saves changes to the shelf; when `rollback`, reverts them in the work tree (Shelve Changes). */
   async shelve(repo: Repository, changes: Change[], name: string, rollback = true): Promise<StoredShelf> {
+    this.checkStorage();
     const { patch, files, selected } = await createPatch(repo, changes);
     if (!files.length) throw new Error(translate('The selected changes affect only directories and no files, so they cannot be shelved'));
     checkedSections(patch, files);
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-    fs.writeFileSync(this.patchFile(id), patch);
+    fs.writeFileSync(this.patchFile(id), patch, { flag: 'wx' });
     const item: StoredShelf = { id, root: repo.root, name: name.trim() || translate('Shelved changes'), date: Math.floor(Date.now() / 1000), files };
     this.items.push(item);
     this.save();
@@ -120,6 +194,7 @@ export class Shelf {
    * On conflicts the entry stays active (marked conflicted) until `markResolved`.
    */
   async unshelve(repo: Repository, id: string, paths: string[] | undefined, removeApplied: boolean): Promise<{ conflicts: boolean }> {
+    this.checkStorage();
     const item = this.get(id);
     if (!item) throw new Error(translate('Shelved changeList {0} not found', id));
     const sections = checkedSections(this.readPatch(id), item.files);
@@ -145,6 +220,7 @@ export class Shelf {
    * Recently Deleted exactly like a conflict-free unshelve would have done (`removeApplied`).
    */
   async markResolved(id: string, paths: string[] | undefined, removeApplied: boolean) {
+    this.checkStorage();
     const item = this.get(id);
     if (!item || !item.conflicted) return;
     const sections = checkedSections(this.readPatch(id), item.files);
@@ -165,7 +241,7 @@ export class Shelf {
     } else {
       // Applied files move to a new entry in Recently Deleted, the rest stays.
       const appliedId = `${item.id}-a${Date.now().toString(36)}`;
-      fs.writeFileSync(this.patchFile(appliedId), patch);
+      fs.writeFileSync(this.patchFile(appliedId), patch, { flag: 'wx' });
       this.items.push({ ...item, id: appliedId, files, deleted: true, conflicted: false });
       item.files = remaining;
       fs.writeFileSync(this.patchFile(item.id), remaining.map(f => requireSection(sections, f.path)).join(''));
@@ -175,6 +251,7 @@ export class Shelf {
   }
 
   rename(id: string, name: string) {
+    this.checkStorage();
     const s = this.get(id);
     if (s) {
       s.name = name;
@@ -184,6 +261,7 @@ export class Shelf {
 
   /** Delete moves to Recently Deleted; deleting from Recently Deleted removes permanently. */
   delete(ids: string[], permanently = false) {
+    this.checkStorage();
     for (const id of ids) {
       const s = this.get(id);
       if (!s) continue;
@@ -200,6 +278,7 @@ export class Shelf {
 
   /** Removes files from a shelved changelist. */
   deleteFiles(id: string, paths: string[]) {
+    this.checkStorage();
     const s = this.get(id);
     if (!s) return;
     const sections = checkedSections(this.readPatch(id), s.files);
@@ -214,6 +293,7 @@ export class Shelf {
   }
 
   restore(ids: string[]) {
+    this.checkStorage();
     for (const id of ids) {
       const s = this.get(id);
       if (s) s.deleted = false;
@@ -236,8 +316,9 @@ export class Shelf {
 
   /** Imports a patch file into the shelf. */
   importPatch(root: string, name: string, patch: string) {
+    this.checkStorage();
     const id = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`;
-    fs.writeFileSync(this.patchFile(id), patch);
+    fs.writeFileSync(this.patchFile(id), patch, { flag: 'wx' });
     const files: PatchFile[] = [];
     for (const [p, section] of splitPatch(patch)) {
       const status = /^new file mode/m.test(section) ? 'A' : /^deleted file mode/m.test(section) ? 'D' : /^rename from (.*)$/m.test(section) ? 'R' : 'M';

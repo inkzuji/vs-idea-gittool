@@ -1,3 +1,4 @@
+import { refreshGithubProtection } from './github';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
@@ -5,7 +6,7 @@ import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
 import { GitError } from '../../git/exec';
 import { Repository } from '../../git/repository';
-import { forcePushProblem } from './protection';
+import { ensureUnprotected, forcePushProblem } from './protection';
 
 /**
  * Git operations used by the ops feature. This module does not show UI: it returns results that
@@ -24,7 +25,7 @@ export type OperationOutcome =
    * `handled`: the Conflicts dialog was already shown for them (and the notification about the ones left).
    * `savedChangesKept`: the operation stopped with conflicts, so the changes saved by a smart operation were not restored.
    */
-  | { kind: 'conflicts'; output: string; files: string[]; handled?: boolean; savedChangesKept?: boolean }
+  | { kind: 'conflicts'; output: string; files: string[]; handled?: boolean; savedChangesKept?: boolean; stashHash?: string }
   /** Local changes (or untracked files) would be overwritten. */
   | { kind: 'localChanges'; output: string; files: string[]; untracked: boolean }
   /** Rebase stopped at an `edit` entry. */
@@ -173,6 +174,8 @@ export class StashSaver implements ChangesSaver {
   readonly method = 'stash' as const;
   private hash: string | undefined;
 
+  get savedHash() { return this.hash; }
+
   constructor(private readonly includeUntracked = false) {}
 
   async save(repo: Repository, reason: string): Promise<boolean> {
@@ -186,17 +189,18 @@ export class StashSaver implements ChangesSaver {
   }
 
   async restore(repo: Repository): Promise<OperationOutcome> {
-    // Find our entry: other stashes could have been created meanwhile.
-    let ref = 'stash@{0}';
-    if (this.hash) {
-      const list = await repo.execText(['stash', 'list', '--format=%gd %H'], { quiet: true, allowFailure: true });
-      const line = list.split('\n').find(l => l.endsWith(` ${this.hash}`));
-      if (line) ref = line.split(' ')[0];
+    // Never pop another entry, or retry without --index: the staged blob may exist only in the stash.
+    const list = await repo.execText(['stash', 'list', '--format=%gd %H'], { quiet: true, allowFailure: true });
+    const ref = list.split('\n').find(line => line.endsWith(` ${this.hash}`))?.split(' ')[0];
+    if (ref) {
+      const result = await runConflictAware(repo, ['stash', 'pop', '--index', ref]);
+      // Git also says 'conflicts in index' when --index failed before applying any files.
+      if (result.kind === 'success' || (result.kind === 'conflicts' && result.files.length)) return result;
+      const output = translate('Local changes were stashed but could not be restored automatically: {0}', result.output);
+      return { kind: 'error', output, error: new GitError(output, ['stash', 'pop', '--index', ref], 1, '', result.output) };
     }
-    const pop = await runConflictAware(repo, ['stash', 'pop', '--index', ref]);
-    // --index fails when the index cannot be restored; retry without it.
-    if (pop.kind === 'error') return runConflictAware(repo, ['stash', 'pop', ref]);
-    return pop;
+    const output = translate('Local changes were stashed but could not be restored automatically: {0}', this.hash ?? 'refs/stash');
+    return { kind: 'error', output, error: new GitError(output, ['stash', 'list'], 1, '', '') };
   }
 }
 
@@ -217,13 +221,11 @@ export async function smartOperation(repo: Repository, op: () => Promise<Operati
   }
   const result = await op();
   if (!saved) return result;
-  if (result.kind === 'error' || result.kind === 'localChanges') {
-    await saver.restore(repo);
-    return result;
-  }
   // Git cannot apply the saved changes in the middle of a merge, rebase, cherry-pick or revert: like
   // GitPreservingProcess, they stay saved ("Local changes were not restored").
-  if (result.kind === 'conflicts' && repo.detectOperation() !== 'none') return { ...result, savedChangesKept: true };
+  if (result.kind === 'conflicts' && repo.detectOperation() !== 'none') {
+    return { ...result, savedChangesKept: true, stashHash: saver instanceof StashSaver ? saver.savedHash : undefined };
+  }
   const restored = await saver.restore(repo);
   if (restored.kind !== 'success') return restored;
   return result;
@@ -288,7 +290,7 @@ export async function push(repo: Repository, spec: PushSpec, opts: RunOptions = 
   else if (spec.tags === 'current') args.push('--follow-tags');
   if (spec.noVerify) args.push('--no-verify');
   if (spec.setUpstream) args.push('--set-upstream');
-  const src = spec.source.startsWith('refs/') || /^[0-9a-f]{40}$/.test(spec.source) ? spec.source : `refs/heads/${spec.source}`;
+  const src = spec.source.startsWith('refs/') || /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(spec.source) ? spec.source : `refs/heads/${spec.source}`;
   args.push('--', spec.remote, `${src}:refs/heads/${spec.target}`);
   const r = await repo.exec(args, {
     allowFailure: true,
@@ -328,7 +330,11 @@ export type FetchOptions = RunOptions & { prune?: boolean };
 
 export async function fetch(repo: Repository, remote: string | 'all', opts: FetchOptions = {}): Promise<{ ok: boolean; output: string; error?: GitError }> {
   const args = ['fetch', '--progress'];
-  if (opts.prune) args.push('--prune');
+  const tags = vscode.workspace.getConfiguration('ideagittool', vscode.Uri.file(repo.root)).get<string>('fetch.tags', 'auto');
+  if (opts.prune || tags === 'sync') args.push('--prune');
+  if (tags === 'sync') args.push('--prune-tags');
+  if (tags === 'always') args.push('--tags');
+  if (tags === 'never') args.push('--no-tags');
   if (remote === 'all') args.push('--all');
   else args.push(remote);
   const r = await repo.exec(args, {
@@ -339,6 +345,13 @@ export async function fetch(repo: Repository, remote: string | 'all', opts: Fetc
       if (t && opts.progress) opts.progress(t);
     },
   });
+  if (r.exitCode === 0) {
+    try {
+      await refreshGithubProtection(repo);
+    } catch (error) {
+      void vscode.window.showWarningMessage(translate('Could not refresh GitHub branch protection: {0}', String(error)));
+    }
+  }
   return { ok: r.exitCode === 0, output: r.stderr, error: r.exitCode === 0 ? undefined : new GitError(r.stderr.trim(), args, r.exitCode, r.stdout, r.stderr) };
 }
 
@@ -350,6 +363,8 @@ export interface UpdateResult {
   files: number;
   before?: string;
   after?: string;
+  /** Immutable upstream tip read immediately after fetching. */
+  upstreamTip?: string;
   /** Result of restoring local changes saved with `saver`, when they were saved and restored. */
   restore?: OperationOutcome;
   /** The saved changes are still in the stash / shelf (the update stopped, or restoring failed). */
@@ -406,8 +421,9 @@ export async function updateRepository(repo: Repository, method: UpdateMethod, o
     if (!f.ok) return { outcome: { kind: 'error', output: f.output, error: f.error! }, commits: 0, files: 0 };
   }
   const upAfter = await revParse(repo, up);
+  if (!upAfter) return { outcome: { kind: 'skipped', output: '', reason: 'no tracked branch' }, commits: 0, files: 0 };
   const forcePushed: ForcePushedInfo | undefined =
-    upBefore && upAfter && upBefore !== upAfter && !(await isAncestor(repo, upBefore, upAfter))
+    upBefore && upBefore !== upAfter && !(await isAncestor(repo, upBefore, upAfter))
       ? { branch: branch.stdout.trim(), upstream: up, oldHash: upBefore, newHash: upAfter }
       : undefined;
   const before = (await revParse(repo, 'HEAD'))!;
@@ -415,8 +431,8 @@ export async function updateRepository(repo: Repository, method: UpdateMethod, o
     // The branch is recovered from the state recorded here (updateForcePushedBranch), not updated.
     return { outcome: { kind: 'skipped', output: '', reason: 'force-pushed branch' }, commits: 0, files: 0, before, after: before, forcePushed };
   }
-  const incoming = await countCommits(repo, `HEAD..${up}`);
-  if (incoming === 0) return { outcome: { kind: 'success', output: '' }, commits: 0, files: 0, before, after: before, forcePushed };
+  const incoming = await countCommits(repo, `${before}..${upAfter}`);
+  if (incoming === 0) return { outcome: { kind: 'success', output: '' }, commits: 0, files: 0, before, after: before, upstreamTip: upAfter, forcePushed };
   let saved = false;
   if (opts.saver) {
     opts.progress?.(opts.saver.method === 'shelve' ? translate('Shelving local changes…') : translate('Stashing local changes…'));
@@ -429,7 +445,7 @@ export async function updateRepository(repo: Repository, method: UpdateMethod, o
   }
   opts.progress?.(method === 'rebase' ? translate('Rebasing onto {0}…', up) : translate('Merging {0}…', up));
   const auto = opts.saver ? [] : ['--autostash'];
-  const args = method === 'rebase' ? ['rebase', ...auto, up] : ['merge', ...auto, '--no-edit', up];
+  const args = method === 'rebase' ? ['rebase', ...auto, upAfter] : ['merge', ...auto, '--no-edit', upAfter];
   const outcome = await runConflictAware(repo, args, opts);
   const after = (await revParse(repo, 'HEAD')) ?? before;
   let files = 0;
@@ -449,7 +465,7 @@ export async function updateRepository(repo: Repository, method: UpdateMethod, o
       savedChangesKept = restore.kind === 'error';
     }
   }
-  return { outcome, commits: incoming, files, before, after, restore, savedChangesKept, forcePushed };
+  return { outcome, commits: incoming, files, before, after, upstreamTip: upAfter, restore, savedChangesKept, forcePushed };
 }
 
 export interface ForcePushedUpdateResult {
@@ -459,6 +475,7 @@ export interface ForcePushedUpdateResult {
   backup?: string;
   error?: GitError;
   update?: UpdateResult;
+  upstreamTip?: string;
   cherryPick?: OperationOutcome;
   restore?: OperationOutcome;
   /** Number of local commits that were (to be) cherry-picked onto the fetched tip. */
@@ -523,7 +540,8 @@ export async function updateForcePushedBranch(
       return { result: 'error', error: e instanceof GitError ? e : new GitError(String(e), ['stash'], 1, '', '') };
     }
   }
-  const reset = await repo.exec(['reset', '--hard', up], { allowFailure: true });
+  const upstreamTip = await revParse(repo, up);
+  const reset = await repo.exec(['reset', '--hard', upstreamTip ?? up], { allowFailure: true });
   if (reset.exitCode !== 0) {
     const restore = saved ? await opts.saver!.restore(repo) : undefined;
     return { result: 'error', backup, restore, error: new GitError(reset.stderr.trim(), ['reset', '--hard', up], reset.exitCode, reset.stdout, reset.stderr) };
@@ -536,7 +554,7 @@ export async function updateForcePushedBranch(
     await repo.exec(['branch', '-D', backup!], { allowFailure: true });
   }
   const restore = saved ? await opts.saver!.restore(repo) : undefined;
-  return { result: 'success', cherryPick, restore, localCommits: local.length };
+  return { result: 'success', upstreamTip, cherryPick, restore, localCommits: local.length };
 }
 
 /**
@@ -954,6 +972,7 @@ export async function sortOldestFirst(repo: Repository, hashes: string[]): Promi
 export async function rewordCommit(repo: Repository, hash: string, message: string, opts: RunOptions = {}): Promise<OperationOutcome> {
   const head = await revParse(repo, 'HEAD');
   const full = (await revParse(repo, hash)) ?? hash;
+  await ensureUnprotected(repo, [full]);
   if (full === head) {
     return runConflictAware(repo, ['commit', '--amend', '--only', '--allow-empty', '--no-verify', '-m', message], opts);
   }
@@ -1005,8 +1024,15 @@ export async function squashCommits(repo: Repository, hashes: string[], message:
 export async function fixupInto(repo: Repository, hash: string, squash: boolean, opts: RunOptions = {}): Promise<OperationOutcome> {
   const commit = await runConflictAware(repo, ['commit', `--${squash ? 'squash' : 'fixup'}=${hash}`, '--no-edit', '--no-verify'], opts);
   if (commit.kind !== 'success') return commit;
+  return autosquashSelected(repo, hash, opts);
+}
+
+export async function autosquashSelected(repo: Repository, hash: string, opts: RunOptions = {}) {
   const base = await rebaseBaseFor(repo, (await revParse(repo, hash)) ?? hash);
-  return runConflictAware(repo, ['rebase', '--interactive', '--autosquash', '--autostash', base ?? '--root'], { ...opts, env: { GIT_SEQUENCE_EDITOR: ':', GIT_EDITOR: ':' } });
+  const run = () => runConflictAware(repo, ['rebase', '--interactive', '--autosquash', '--rebase-merges', base ?? '--root'], {
+    ...opts, env: { GIT_SEQUENCE_EDITOR: ':', GIT_EDITOR: ':' },
+  });
+  return await hasLocalChanges(repo) ? smartOperation(repo, run, 'autosquash', new StashSaver()) : run();
 }
 
 /** Commit messages of the given commits, oldest first (for the squash dialog). */

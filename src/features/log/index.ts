@@ -7,7 +7,7 @@ import { getExtensionUri } from '../../host/webviewHost';
 import { registerAnnotate } from './annotate';
 import { registerInlineBlame } from './inlineBlame';
 import { registerCompare } from './compare';
-import { EMPTY_FILTERS, filtersTitle, LogFilters, LogOptions } from './filters';
+import { EMPTY_FILTERS, filtersTitle, LogFilters, LogOptions, parseLogCommand } from './filters';
 import { LogTab, LogTabState } from './logTab';
 import { showLogOnStartup } from './startup';
 import { fileFromArg } from './util';
@@ -169,6 +169,19 @@ export function register(ctx: Ctx) {
     if (arg?.branch || arg?.path) {
       await tabs.newTab(repo, { filters: { ...EMPTY_FILTERS, branches: arg.branch ? [arg.branch] : [], paths: arg.path ? [arg.path] : [] } });
     } else await tabs.showMain(repo);
+  });
+
+  ctx.command('ideagittool.log.command', async () => {
+    const repo = await repoFromArg(ctx, undefined);
+    if (!repo) return;
+    const command = await vscode.window.showInputBox({
+      title: translate('Show Git Log for Command…'),
+      placeHolder: 'git log --author="Jane Doe" main..HEAD -- src',
+      validateInput(value) {
+        try { parseLogCommand(value); } catch (error) { return String(error); }
+      },
+    });
+    if (command?.trim()) await tabs.newTab(repo, { filters: { ...EMPTY_FILTERS, command } });
   });
 
   ctx.command('ideagittool.log.newTab', async (arg?: { root?: string; filters?: LogFilters; multi?: boolean }) => {

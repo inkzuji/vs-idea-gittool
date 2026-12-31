@@ -1,3 +1,4 @@
+import { resolveDirectoryPath, isInside } from '../../git/paths';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
@@ -154,7 +155,20 @@ export function registerConflictEditor(ctx: Ctx, conflicts: ConflictsController)
   let asking = false;
 
   const update = () => {
-    const next = new Set(ctx.repos.repositories.flatMap(r => r.status.conflicts.map(c => vscode.Uri.file(path.join(c.root, c.path)).toString())));
+    const next = new Set<string>();
+    const folders = (vscode.workspace.workspaceFolders ?? []).map(folder => ({
+      alias: folder.uri.fsPath, real: resolveDirectoryPath(folder.uri.fsPath),
+    }));
+    for (const repo of ctx.repos.repositories) {
+      for (const c of repo.status.conflicts) {
+        const file = repo.absPath(c.path);
+        next.add(vscode.Uri.file(file).toString());
+        for (const folder of folders) {
+          const rel = path.relative(folder.real, file);
+          if (isInside(rel)) next.add(vscode.Uri.file(path.join(folder.alias, rel)).toString());
+        }
+      }
+    }
     const same = next.size === files.size && [...next].every(f => files.has(f));
     if (same) return;
     files = next;
@@ -190,7 +204,7 @@ export function registerConflictEditor(ctx: Ctx, conflicts: ConflictsController)
     const target = uri instanceof vscode.Uri ? uri : vscode.window.activeTextEditor?.document.uri;
     if (!target) return;
     const repo = ctx.repos.getForFile(target.fsPath);
-    const c = repo?.status.conflicts.find(x => path.join(x.root, x.path) === target.fsPath);
+    const c = repo?.status.conflicts.find(x => x.path === repo.relPath(target.fsPath));
     if (!repo || !c) {
       void vscode.window.showInformationMessage(translate('No conflicts to resolve'));
       return;

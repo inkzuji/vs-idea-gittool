@@ -233,7 +233,8 @@ export class Repository implements vscode.Disposable {
     this.refs = refs;
   }
 
-  private async loadRemotes() {
+  /** Read just the remote URLs when a batched fetch needs the new GitHub protection source. */
+  async loadRemotes() {
     const out = await this.execText(['remote', '-v'], { quiet: true });
     const map = new Map<string, Remote>();
     for (const line of out.split('\n')) {

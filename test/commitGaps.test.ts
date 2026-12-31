@@ -1,3 +1,4 @@
+import { mapPatch } from '../src/features/ops/history';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execSync } from 'node:child_process';
@@ -66,4 +67,14 @@ test('revert resolved brings the conflict back', async () => {
   await repo.refresh();
   assert.equal(repo.status.conflicts.length, 1, 'conflict restored');
   assert.match(fs.readFileSync(path.join(dir, 'old.txt'), 'utf8'), /<<<<<<< ours/);
+});
+
+test('patch preview maps only selected paths and rejects bases outside the repository', () => {
+  const files = ['one', 'two'];
+  const selection = { selected: [1], directory: 'src/sub/', strip: 2 };
+  assert.deepEqual(mapPatch(files, selection), { patch: 'two', args: ['apply', '-p2', '--directory=src/sub'] });
+  for (const directory of ['/tmp', 'C:/outside', '.git/hooks', 'foo/../bar', '  /outside']) {
+    assert.throws(() => mapPatch(files, { ...selection, directory }), /inside the repository/);
+  }
+  assert.throws(() => mapPatch(files, { ...selection, selected: [] }), /empty/);
 });

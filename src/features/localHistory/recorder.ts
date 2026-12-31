@@ -1,3 +1,4 @@
+import { isInside, resolveDirectoryPath } from '../../git/paths';
 import { createHash } from 'node:crypto';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
@@ -237,6 +238,33 @@ export class LocalHistoryRecorder implements vscode.Disposable {
 
   // ------------------------------------------------------------------ external changes
 
+  /** A filesystem watcher can coalesce a stash and a quick restore into one unchanged file. */
+  captureChanges(paths: string[]) {
+    const before = new Map<string, FileState>();
+    if (!this.enabled) return () => {};
+    const folders = (vscode.workspace.workspaceFolders ?? []).map(f => ({
+      alias: f.uri.fsPath, real: resolveDirectoryPath(f.uri.fsPath),
+    }));
+    for (const file of paths.slice(0, MAX_DIR_FILES)) {
+      const folder = folders.find(f => isInside(path.relative(f.real, file)));
+      const p = normPath(folder ? path.join(folder.alias, path.relative(folder.real, file)) : file);
+      if (!this.skip(p)) before.set(p, this.readState(p));
+    }
+    return () => {
+      if (!this.enabled) return;
+      const group = this.store.newGroup();
+      const events: LhEvent[] = [];
+      for (const [p, initial] of before) {
+        const after = this.readState(p);
+        if (initial === undefined || after === undefined || initial === after) continue;
+        if (this.store.latestState(p) === after) continue;
+        const kind = initial === null ? 'create' : after === null ? 'delete' : 'change';
+        events.push(this.store.record({ kind, path: p, before: initial, after, external: true, group }));
+      }
+      this.fire(...events);
+    };
+  }
+
   private enqueue(u: vscode.Uri, kind: 'change' | 'create' | 'delete') {
     if (!this.enabled || u.scheme !== 'file' || this.skip(u.fsPath)) return;
     const p = normPath(u.fsPath);
@@ -284,11 +312,15 @@ export class LocalHistoryRecorder implements vscode.Disposable {
       let before = this.store.latestState(p);
       // A baseline read before the change started is the best "before"; one read later may already
       // contain the change, then the git version is used.
-      const base = this.baseline.get(p);
+      // Watcher paths may retain workspace aliases (/var vs /private/var on macOS).
+      // Keep the alias in the history, but look up the baseline by the real Git root.
+      const repo = before === undefined ? this.ctx.repos.getForFile(p) : undefined;
+      const baselinePath = repo ? normPath(repo.absPath(repo.relPath(p))) : p;
+      const base = this.baseline.get(baselinePath);
       if (before === undefined && base && base.time < batchStart) before = base.state;
       if (before === undefined && !this.store.hasSeen(p)) before = await this.gitBase(p);
       if (!this.enabled) return;
-      this.baseline.delete(p);
+      this.baseline.delete(baselinePath);
       if (before !== undefined && before === after) continue;
       if (before === undefined && kind === 'create' && !this.store.hasSeen(p)) before = null;
       const k = after === null ? 'delete' : before === null || (before === undefined && kind === 'create') ? 'create' : 'change';

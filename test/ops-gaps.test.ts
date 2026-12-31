@@ -4,6 +4,7 @@ import { execSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as os from 'node:os';
 import * as path from 'node:path';
+import { makeSaver } from '../src/features/ops/common';
 import { Repository } from '../src/git/repository';
 import {
   ChangesSaver,
@@ -14,6 +15,7 @@ import {
   removeWorktree,
   resetToRemoteBranch,
   samePath,
+  smartOperation,
   StashSaver,
   updateForcePushedBranch,
   updateRepository,
@@ -44,6 +46,47 @@ function remoteSetup() {
   sh(b, `git clone -q ${bare} . && git config user.name t && git config user.email t@t`);
   return { bare, a, b };
 }
+
+test('default shelf preserves separate HEAD, index and working tree contents on update and smart operations', async () => {
+  const { a, b } = remoteSetup();
+  sh(b, 'echo incoming > other && git add other && git commit -qm incoming && git push -q');
+  const repo = await open(a);
+  sh(a, 'echo staged > base.txt && git add base.txt && echo local > base.txt && echo unrelated > unknown');
+  const verify = () => {
+    assert.equal(sh(a, 'git show HEAD:base.txt'), 'base\n');
+    assert.equal(sh(a, 'git show :base.txt'), 'staged\n');
+    assert.equal(fs.readFileSync(path.join(a, 'base.txt'), 'utf8'), 'local\n');
+    assert.equal(sh(a, 'git stash list'), '');
+  };
+  const saver = makeSaver();
+  assert.equal(saver.method, 'shelve');
+  const update = await updateRepository(repo, 'merge', { saver });
+  assert.equal(update.outcome.kind, 'success');
+  assert.equal(update.restore?.kind, 'success');
+  assert.equal(saver.method, 'stash');
+  assert.equal(sh(a, 'git show HEAD:other'), 'incoming\n');
+  verify();
+  const result = await smartOperation(repo, async () => {
+    assert.equal(sh(a, 'git status --porcelain'), '?? unknown\n');
+    return { kind: 'success', output: '' };
+  }, 'checkout', makeSaver(undefined, true));
+  assert.equal(result.kind, 'success');
+  verify();
+});
+
+test('an incoming edit that prevents index recovery leaves both saved versions available', async () => {
+  const { a, b } = remoteSetup();
+  sh(b, 'echo incoming > base.txt && git commit -qam incoming && git push -q');
+  sh(a, 'echo staged > base.txt && git add base.txt && echo local > base.txt');
+  const repo = await open(a);
+  const update = await updateRepository(repo, 'merge', { saver: makeSaver() });
+  assert.equal(update.outcome.kind, 'success');
+  assert.equal(update.restore?.kind, 'error');
+  assert.equal(update.savedChangesKept, true);
+  assert.equal(sh(a, 'git show stash^2:base.txt'), 'staged\n');
+  assert.equal(sh(a, 'git show stash:base.txt'), 'local\n');
+  assert.equal(sh(a, 'git status --porcelain'), '');
+});
 
 test('update with an explicit stash saves and restores local changes', async () => {
   const { a, b } = remoteSetup();

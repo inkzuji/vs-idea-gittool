@@ -7,6 +7,7 @@ import { splitNul } from '../../git/exec';
 import { shortHash } from '../../host/gitContent';
 import { translate } from '../../shared/l10n';
 import { Change } from '../../shared/types';
+import { autosquashSelected } from '../ops/engine';
 import { ensureUnprotected } from '../ops/protection';
 import { indexRecord } from './chunks';
 
@@ -14,10 +15,12 @@ export const EMPTY_TREE = '4b825dc642cb6eb9a060e54bf8d69288fbee4904';
 
 export interface CommitOptions {
   amend: boolean;
+  expectedHead?: string;
   /** "Name <email>" override. */
   author?: string;
   signOff: boolean;
   gpgSign: boolean;
+  signingKey?: string;
   /** Run Git hooks (when false, --no-verify). */
   runHooks: boolean;
   /** Commit renames separately first ("Create extra commit with file movements"). */
@@ -89,6 +92,14 @@ export async function addFiles(repo: Repository, paths: string[], force = false)
   await repo.exec(['add', ...(force ? ['-f'] : []), '--pathspec-from-file=-', '--pathspec-file-nul'], { env: literalPaths, input: nulList(paths) });
 }
 
+/** Recheck the actual HEAD at the write boundary, even for direct index and chunk commits. */
+export async function verifyAmendHead(repo: Repository, expectedHead?: string) {
+  const head = (await repo.execText(['rev-parse', '--verify', 'HEAD'], { quiet: true })).trim();
+  if (!head || (expectedHead && expectedHead !== head)) throw new Error(translate('Branch changed. Refresh and retry.'));
+  await ensureUnprotected(repo, [head]);
+  return head;
+}
+
 /** A file committed partially: `content` is HEAD plus the selected chunks, `index` the index plus the same chunks. */
 export interface PartialFile {
   change: Change;
@@ -108,6 +119,7 @@ export interface PartialFile {
  * staged changes of the partial files (plus the selection); the work tree is never touched.
  */
 export async function commitChanges(repo: Repository, changes: Change[], message: string, opts: CommitOptions, partial: PartialFile[] = []): Promise<void> {
+  if (opts.amend) await verifyAmendHead(repo, opts.expectedHead);
   const merging = repo.detectOperation() === 'merge' || repo.detectOperation() === 'cherry-pick' || repo.detectOperation() === 'revert';
   // A merge commits the whole index: chunk selections cannot be honored.
   if (merging) changes = [...changes, ...partial.map(p => p.change)], (partial = []);
@@ -131,7 +143,7 @@ export async function commitChanges(repo: Repository, changes: Change[], message
     if (opts.amend) args.push('--amend');
     if (opts.author) args.push(`--author=${opts.author}`);
     if (opts.signOff) args.push('--signoff');
-    if (opts.gpgSign) args.push('-S');
+    if (opts.signingKey || opts.gpgSign) args.push('-S' + (opts.signingKey || ''));
     if (!opts.runHooks) args.push('--no-verify');
     if (tmpIndex) {
       if (await hasHead(repo)) await repo.exec(['read-tree', 'HEAD'], { env, quiet: true });
@@ -210,6 +222,7 @@ export async function commitMovements(repo: Repository, changes: Change[]): Prom
  * like IntelliJ with the staging area enabled. Other staged files stay staged.
  */
 export async function commitIndex(repo: Repository, staged: Change[], message: string, opts: CommitOptions) {
+  if (opts.amend) await verifyAmendHead(repo, opts.expectedHead);
   const index = tmpFile('ideagittool-commit-index');
   const env = { GIT_INDEX_FILE: index };
   const msgFile = tmpFile('ideagittool-commit-msg');
@@ -227,14 +240,18 @@ export async function commitIndex(repo: Repository, staged: Change[], message: s
       const tab = rec.indexOf('\t');
       if (tab > 0 && wanted.has(rec.slice(tab + 1))) info += `${rec.replace(/^(\d+) ([0-9a-f]+) 0\t/, '$1 $2\t')}\0`;
     }
-    // The old path of a staged rename is gone from the index; drop it from the commit as well (a copy keeps it).
-    for (const c of staged) if (c.status === 'R' && c.oldPath && c.oldPath !== c.path) info += `0 ${'0'.repeat(40)}\t${c.oldPath}\0`;
+    // Deletions and old rename paths are absent from ls-files, but still present in the HEAD tree.
+    for (const c of staged) {
+      const status = c.index ?? c.status;
+      const removed = status === 'D' ? c.path : status === 'R' ? c.oldPath : undefined;
+      if (removed) info += '0 ' + '0'.repeat(40) + '\t' + removed + '\0';
+    }
     if (info) await repo.exec(['update-index', '-z', '--index-info'], { env, input: info, quiet: true });
     const args = ['commit', '-F', msgFile];
     if (opts.amend) args.push('--amend');
     if (opts.author) args.push(`--author=${opts.author}`);
     if (opts.signOff) args.push('--signoff');
-    if (opts.gpgSign) args.push('-S');
+    if (opts.signingKey || opts.gpgSign) args.push('-S' + (opts.signingKey || ''));
     if (!opts.runHooks) args.push('--no-verify');
     await repo.exec(args, { env });
   } finally {
@@ -248,13 +265,16 @@ export async function commitIndex(repo: Repository, staged: Change[], message: s
  * The target is validated (and checked against protected branches) before anything is written, so a bad
  * target never leaves the fixup commit behind.
  */
-export async function amendSpecificCommit(repo: Repository, hash: string, changes: Change[], message: string, opts: CommitOptions, partial: PartialFile[] = []) {
-  await verifyAmendTarget(repo, hash);
+export async function amendSpecificCommit(repo: Repository, hash: string, changes: Change[], message: string, opts: CommitOptions & { staging?: boolean }, partial: PartialFile[] = []) {
+  await verifyAmendHead(repo, opts.expectedHead);
+  hash = await verifyAmendTarget(repo, hash);
   await ensureUnprotected(repo, [hash]);
-  await commitChanges(repo, changes, `amend! ${hash}\n\n${message}`, { ...opts, amend: false }, partial);
-  await repo.exec(['-c', 'sequence.editor=:', 'rebase', '-i', '--autosquash', '--autostash', `${hash}~1`], {
-    env: { GIT_SEQUENCE_EDITOR: ':', GIT_EDITOR: ':' },
-  });
+  const subject = `amend! ${hash}\n\n${message}`;
+  const fixup = { ...opts, amend: false, extraMoveCommit: false };
+  if (opts.staging && changes.length) await commitIndex(repo, changes, subject, fixup);
+  else await commitChanges(repo, changes, subject, fixup, partial);
+  // Git's --autostash would restore unselected index entries as working-tree changes.
+  return autosquashSelected(repo, hash);
 }
 
 /** Resolves the full hash of a commit that can be amended from HEAD: reachable from HEAD and not the root commit. */

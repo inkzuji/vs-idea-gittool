@@ -198,15 +198,16 @@ export async function withSmartOperation(
   const first = await run(false);
   if (first.kind !== 'localChanges') return first;
   const cap = capitalize(operationName(operation));
+  const saver = makeSaver(first.untracked ? 'stash' : undefined, true);
+  if (saver instanceof ShelveSaver && await hasStagedChanges(repo)) saver.useStash();
   const choice = await showDialog<{ button: string }>(
     'ops.smartOperation',
-    { operation, files: first.files, untracked: first.untracked, root: repo.root },
+    { operation, files: first.files, untracked: first.untracked, root: repo.root, method: saver.method },
     { title: translate('Git {0} Problem', cap) },
   );
   if (!choice || choice.button === 'dont') return undefined;
   if (choice.button === 'force') return run(true);
   // Smart Checkout / Smart Merge save the changes with the configured policy (stash or shelve).
-  const saver = makeSaver(undefined, true);
   const outcome = await smartOperation(repo, () => run(false), operation, saver);
   if (outcome.kind !== 'conflicts') return outcome;
   if (outcome.savedChangesKept) {
@@ -245,6 +246,10 @@ export function fetchPrune(): boolean {
 
 // ------------------------------------------------------------------ preserving local changes
 
+async function hasStagedChanges(repo: Repository) {
+  return !!(await repo.execText(['diff', '--cached', '--name-only', '-z'], { quiet: true }));
+}
+
 /**
  * Shelf-based saver: uses the commit feature's shelf (`ideagittool.shelveSilently {root, name}` → shelf id,
  * `ideagittool.unshelveSilently {id}` → {ok, conflicts}). Falls back to the stash when the shelf commands fail.
@@ -256,8 +261,15 @@ export class ShelveSaver implements ChangesSaver {
 
   constructor(private readonly includeUntracked: boolean) {}
 
+  useStash(includeUntracked = false) {
+    this.method = 'stash';
+    return this.fallback ??= new StashSaver(includeUntracked);
+  }
+
   async save(repo: Repository, reason: string): Promise<boolean> {
     const name = `Uncommitted changes before ${capitalize(reason)} at ${new Date().toLocaleString()}`;
+    // A shelf records HEAD → working tree only. Even a staged-only file must stay staged.
+    if (this.fallback || await hasStagedChanges(repo)) return this.useStash().save(repo, reason);
     if (!(await hasLocalChanges(repo, this.includeUntracked))) return false;
     try {
       const id = await vscode.commands.executeCommand<string | undefined>('ideagittool.shelveSilently', { root: repo.root, name });
@@ -265,9 +277,7 @@ export class ShelveSaver implements ChangesSaver {
       await repo.refresh();
       return !!this.id;
     } catch {
-      this.method = 'stash';
-      this.fallback = new StashSaver(this.includeUntracked);
-      return this.fallback.save(repo, reason);
+      return this.useStash(this.includeUntracked).save(repo, reason);
     }
   }
 
@@ -289,7 +299,7 @@ export class ShelveSaver implements ChangesSaver {
 
 /** Saver for the "Clean working tree using Stash / Shelve" policy (ideagittool.update.saveChangesPolicy). */
 export function makeSaver(policy?: string, includeUntracked = false): ChangesSaver {
-  const p = policy ?? settings().get<string>('update.saveChangesPolicy', 'stash');
+  const p = policy ?? settings().get<string>('update.saveChangesPolicy', 'shelve');
   return p === 'shelve' ? new ShelveSaver(includeUntracked) : new StashSaver(includeUntracked);
 }
 

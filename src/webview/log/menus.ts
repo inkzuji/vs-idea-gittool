@@ -67,6 +67,7 @@ export async function commitMenu(anchor: Anchor) {
     { label: t('Squash Commits…'), disabled: rows.length < 2 || !noMergesEditable, action: a('squash') },
     { label: t('Interactively Rebase from Here…'), disabled: !one || !noMergesEditable, action: a('interactiveRebase') },
     { label: t('Push All up to Here…'), disabled: !one || !info.inHead || head.detached, action: a('pushUpTo') },
+    { label: t('Push Selected Commits…'), disabled: !info.hasRemoteBranches || info.hasMerges || !!info.mixedRoots || info.operation !== 'none', action: a('pushSelected') },
     { label: t('Add Commits to Remote Branch…'), disabled: !info.hasRemoteBranches || info.hasMerges || !!info.mixedRoots || info.operation !== 'none', action: a('addToRemote') },
     { separator: true },
     ...branchGroups,
@@ -152,7 +153,7 @@ export function refActions(r: MergedRef, current: string | undefined): MenuEntry
       { separator: true },
       { label: t('Push Tag…'), action: act('push') },
       { separator: true },
-      { label: t('Delete'), icon: 'general/delete', action: act('delete') },
+      { label: t('Delete'), icon: 'general/delete', disabled: r.deleteDisabled, action: act('delete') },
     ];
   }
   const isCurrent = r.type === 'local' && r.name === current;
@@ -188,14 +189,14 @@ export function refActions(r: MergedRef, current: string | undefined): MenuEntry
       { label: t('Tracked Branch…'), action: act('trackRemote') },
       { separator: true },
       { label: t('Rename…'), action: act('rename') },
-      { label: t('Delete'), icon: 'general/delete', action: act('delete') },
+      { label: t('Delete'), icon: 'general/delete', disabled: r.deleteDisabled, action: act('delete') },
     );
   } else {
     entries.push(
       { label: t("Pull into '{0}' Using Rebase", cur), disabled: !current, action: act('pullRebase') },
       { label: t("Pull into '{0}' Using Merge", cur), disabled: !current, action: act('pullMerge') },
       { separator: true },
-      { label: t('Delete'), icon: 'general/delete', action: act('delete') },
+      { label: t('Delete'), icon: 'general/delete', disabled: r.deleteDisabled, action: act('delete') },
     );
   }
   entries.push({ separator: true }, { label: r.favorite ? t('Remove from Favorites') : t('Add to Favorites'), icon: r.favorite ? 'nodes/star' : 'nodes/starEmpty', action: act('toggleFavorite') });
@@ -262,7 +263,7 @@ export async function changesMenu(anchor: Anchor, changes: Change[]) {
 export function viewOptionsMenu(): MenuEntry[] {
   const s = store.settings;
   const toggle = (key: keyof typeof s) => () => store.updateSettings({ [key]: !s[key] } as any);
-  const col = (key: 'author' | 'date' | 'hash' | 'signature') => () => store.updateSettings({ columns: { ...s.columns, [key]: !s.columns[key] } });
+  const col = (key: 'author' | 'date' | 'hash' | 'signature' | 'checks') => () => store.updateSettings({ columns: { ...s.columns, [key]: !s.columns[key] } });
   return [
     { separator: true, label: t('Show') },
     ...(store.init.multi ? [{ label: t('Root Names'), checked: s.showRootNames, action: toggle('showRootNames') }] : []),
@@ -277,6 +278,7 @@ export function viewOptionsMenu(): MenuEntry[] {
         { label: t('Author'), checked: s.columns.author, action: col('author') },
         { label: t('Date'), checked: s.columns.date, action: col('date') },
         { label: t('Hash'), checked: s.columns.hash, action: col('hash') },
+        { label: t('GitHub Checks'), checked: s.columns.checks, action: col('checks') },
         { label: t('GPG Signature'), checked: s.columns.signature, action: col('signature') },
         { separator: true },
         { label: t('Reset Column Order'), disabled: isDefaultColumnOrder(s.columnOrder), action: () => store.updateSettings({ columnOrder: [...DEFAULT_COLUMN_ORDER] }) },
@@ -287,7 +289,7 @@ export function viewOptionsMenu(): MenuEntry[] {
     { label: t('Merge Commits'), checked: s.highlightMergeCommits, action: toggle('highlightMergeCommits') },
     { label: t('Current Branch'), checked: s.highlightCurrentBranch, action: toggle('highlightCurrentBranch') },
     ...(store.init.mode === 'log'
-      ? [{ label: t('Not Cherry-Picked Commits'), checked: !!store.cherryPick, disabled: store.head.detached, action: toggleCherryPicked }]
+      ? [{ label: t('Not Cherry-Picked Commits'), checked: !!store.cherryPick, disabled: store.head.detached || store.commandScope?.fixedBranches, action: toggleCherryPicked }]
       : []),
     ...(store.init.mode === 'history' ? [{ separator: true } as MenuEntry, layoutMenu()] : []),
   ];
@@ -352,6 +354,7 @@ export function graphOptionsMenu(): MenuEntry[] {
   return [
     { separator: true, label: t('Sort') },
     { label: t('By Commit Date'), checked: o.sort === 'date', action: () => void store.setFilters(store.filters, { ...o, sort: 'date' }) },
+    { label: t('Linearize Merges'), checked: o.sort === 'linearize', action: () => void store.setFilters(store.filters, { ...o, sort: 'linearize' }) },
     { label: t('Topologically'), checked: o.sort === 'topo', action: () => void store.setFilters(store.filters, { ...o, sort: 'topo' }) },
     { separator: true, label: t('Options') },
     { label: t('First Parent'), checked: o.firstParent, action: () => void store.setFilters(store.filters, { ...o, firstParent: !o.firstParent }) },

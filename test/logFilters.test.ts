@@ -24,3 +24,21 @@ test('file history follows renames', () => {
   const a = logArgs({ ...EMPTY_FILTERS, paths: ['a.ts'], follow: true }, { sort: 'date', firstParent: false });
   assert.ok(a.includes('--follow') && !a.includes('--parents'));
 });
+
+test('command logs preserve quoted author and path but disallow output overrides', () => {
+  const options = { sort: 'date' as const, firstParent: false };
+  const args = (command: string) => logArgs({ ...EMPTY_FILTERS, command }, options);
+  assert.deepEqual(args('git log --author="Jane Doe" main..HEAD -- "src/a b.ts"'), ['--date-order', '--author=Jane Doe', 'main..HEAD', '--', 'src/a b.ts']);
+  assert.throws(() => args('--output=unexpected'), /Unsupported/);
+  assert.throws(() => args('--format=short'), /Unsupported/);
+  assert.throws(() => args('"unclosed'), /Unclosed/);
+});
+
+test('command logs narrow --all and keep explicit command ranges and pathspecs exclusive', () => {
+  const query = (command: string, branches: string[], paths: string[]) => logArgs({ ...EMPTY_FILTERS, command, branches, paths }, { sort: 'topo', firstParent: false });
+  assert.deepEqual(query('git log --all --no-merges', ['feature'], ['src']), ['--topo-order', '--parents', '--no-merges', 'feature', '--', 'src']);
+  assert.deepEqual(query('main..HEAD', [], ['docs']), ['--topo-order', '--parents', 'main..HEAD', '--', 'docs']);
+  assert.deepEqual(query('--all -- src', ['dev'], []), ['--topo-order', 'dev', '--', 'src']);
+  assert.throws(() => query('--not main', ['dev'], []), /fixed/);
+  assert.throws(() => query('--follow -- a', [], ['b']), /fixed/);
+});

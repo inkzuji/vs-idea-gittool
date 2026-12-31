@@ -2,7 +2,7 @@ import { repositoryName } from '../../shared/repositoryLabel';
 import { buildDirectoryTree, CheckState, TreeNode, walkTree } from '../lib/components';
 import { FileIcon } from '../lib/icons';
 import { t } from '../lib/l10n';
-import { changeKey } from '../../shared/commitProtocol';
+import { changeKey, rowKey } from '../../shared/commitProtocol';
 import { Change } from '../../shared/types';
 
 export interface FileNodeData {
@@ -128,7 +128,7 @@ export function filesOfNodes(nodes: TreeNode<NodeData>[]): Change[] {
   const out: Change[] = [];
   for (const n of nodes) {
     for (const c of filesOf(n)) {
-      const k = changeKey(c);
+      const k = rowKey(c);
       if (!seen.has(k)) {
         seen.add(k);
         out.push(c);

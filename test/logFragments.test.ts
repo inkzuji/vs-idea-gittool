@@ -66,7 +66,7 @@ function history(t: TestContext, tail = 0) {
     await m.reset(EMPTY_FILTERS, { ...options, ...extra });
     return m;
   };
-  return { dir, git, model, subjects: (m: LogModel) => m.rows.map(r => r.commit.subject) };
+  return { dir, git, repo, model, subjects: (m: LogModel) => m.rows.map(r => r.commit.subject) };
 }
 
 test('the global option folds every fragment and keeps both of its ends', async t => {
@@ -120,4 +120,51 @@ test('hidden commits keep the current-branch highlight and parent/child navigati
   assert.equal(h.git('show', '-s', '--format=%s', root), 'base');
   assert.deepEqual(m.childrenOf(root).sort(), [h.git('rev-parse', 'side~4'), h.git('rev-parse', 'main~1')].sort(), 'a fork point has two children');
   assert.equal(m.childrenOf(h.git('rev-parse', 'main')).length, 0, 'the tip has no child');
+});
+
+test('linearized merge reconnects the incoming branch while retaining actual parents', async t => {
+  const h = history(t, 499);
+  await h.repo.refresh();
+  const m = new LogModel([h.repo]);
+  t.after(() => m.dispose());
+  await m.reset(EMPTY_FILTERS, { sort: 'linearize', firstParent: false });
+  await m.ensure(510);
+  const merge = m.rows[499].commit;
+  assert.equal(merge.parents.length, 2);
+  assert.equal(m.rows[500].commit.hash, merge.parents[1]);
+  assert.ok(m.segments.some(edge => edge.from === h.git('rev-parse', 'side~4') && edge.to === merge.parents[0]));
+});
+
+test('persistent log pages reopen, recover corruption and invalidate when refs change', async t => {
+  const h = history(t, 501);
+  await h.repo.refresh();
+  const storage = mkdtempSync(join(tmpdir(), 'igt-index-'));
+  const read = async () => {
+    const m = new LogModel([h.repo], storage);
+    t.after(() => m.dispose());
+    await m.reset(EMPTY_FILTERS, { sort: 'date', firstParent: false });
+    await m.ensure(1000);
+    return h.subjects(m);
+  };
+  const original = await read();
+  assert.deepEqual(await read(), original);
+  const { readdirSync } = await import('node:fs');
+  const base = join(storage, 'log-index-v1');
+  const directory = join(base, readdirSync(base)[0]);
+  writeFileSync(join(directory, '500.json'), '{');
+  assert.deepEqual(await read(), original);
+  h.git('commit', '--allow-empty', '-qm', 'latest');
+  await h.repo.refresh();
+  assert.deepEqual(await read(), ['latest', ...original]);
+});
+
+test('command log applies both a branch and a path to real history', async t => {
+  const h = history(t);
+  const model = await h.model();
+  const filters = { ...EMPTY_FILTERS, command: 'git log --all', branches: ['side'], paths: ['f.txt'] };
+  const options = { sort: 'date' as const, firstParent: false };
+  await model.reset(filters, options);
+  assert.deepEqual(h.subjects(model), ['side 5', 'side 4', 'side 3', 'side 2', 'side 1', 'base']);
+  await model.reset({ ...filters, paths: ['absent'] }, options);
+  assert.deepEqual(h.subjects(model), []);
 });

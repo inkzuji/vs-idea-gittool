@@ -113,6 +113,18 @@ export function LogTable() {
     if (settings.columns.signature) void s.loadSignatures(visible.map(v => v.r?.k ?? v.r?.h).filter((h): h is string => !!h));
   }, [first, last, s.rows.size, s.generation, settings.columns.signature]);
 
+  useEffect(() => {
+    if (!settings.columns.checks) return;
+    const ids = visible.map(v => v.r?.k ?? v.r?.h).filter((h): h is string => !!h);
+    const timer = window.setTimeout(() => void s.loadChecks(ids), 350);
+    const refresh = window.setInterval(() => {
+      if (document.hidden) return;
+      ids.forEach(h => s.checks.delete(h));
+      void s.loadChecks(ids);
+    }, 120000);
+    return () => { clearTimeout(timer); clearInterval(refresh); };
+  }, [first, last, s.rows.size, s.generation, settings.columns.checks]);
+
   const lanes = useMemo(() => Math.max(1, ...visible.map(v => v.r?.g.width ?? 1)), [first, last, s.rows.size, s.generation]);
   const gw = Math.min(graphWidth(lanes), Math.max(60, width * 0.4));
   const cols = settings.columns;
@@ -310,6 +322,10 @@ export function LogTable() {
                           {resizer('hash', ci)}
                         </div>
                       );
+                    case 'checks':
+                      return <div key={col} class="cell checks" data-col={col} style={{ width: cw.checks + 'px' }} data-tip={t('GitHub Checks')}>
+                        {s.checks.get(r.k ?? r.h) ?? '…'}
+                      </div>;
                     case 'signature':
                       return <SignatureCell key={col} hash={r.k ?? r.h} width={cw.signature} />;
                   }

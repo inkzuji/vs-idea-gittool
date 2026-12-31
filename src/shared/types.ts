@@ -28,6 +28,7 @@ export interface Change {
 export type RefType = 'HEAD' | 'local' | 'remote' | 'tag' | 'stash';
 
 export interface Ref {
+  deleteDisabled?: boolean;
   /** Full ref name, for example refs/heads/master. */
   fullName: string;
   /** Short name, for example master, origin/master, v1.0. */

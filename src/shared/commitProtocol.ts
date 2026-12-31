@@ -29,6 +29,9 @@ export interface ViewSettings {
   /** Show Diff Preview: the diff editor follows the selected file (single click or arrow keys). */
   showDiffPreview: boolean;
   showRecycledShelves: boolean;
+  combineStashes?: boolean;
+  stashPreview?: boolean;
+  stashCompareParent?: boolean;
 }
 
 export interface ShelfFileInfo extends Change {
@@ -50,7 +53,18 @@ export interface ChangeRow extends Change {
   inclusionKey?: string;
 }
 
+export interface FixupTarget {
+  root: string;
+  head: string;
+  branch: string;
+  hash: string;
+  subject: string;
+  squash: boolean;
+}
+
 export interface CommitViewState {
+  fixup?: FixupTarget;
+  commitAllWhenEmpty?: boolean;
   repos: CommitRepoInfo[];
   changelists: (ChangeListInfo & { changes: ChangeRow[] })[];
   unversioned: Change[];
@@ -66,12 +80,14 @@ export interface CommitViewState {
   settings: ViewSettings;
   options: CommitOptionsState;
   shelves: ShelfInfo[];
+  shelfError?: string;
   stashes: StashInfo[];
   messageHistory: string[];
   loading: boolean;
 }
 
 export interface StagedInfo {
+  inclusionKey: string;
   root: string;
   path: string;
   oldPath?: string;
@@ -84,7 +100,11 @@ export function changeKey(c: { root: string; path: string }) {
   return `${c.root}\u0000${c.path}`;
 }
 
-/** The path always addresses the file. Only commit inclusion uses the list-specific key. */
+export function stagedKey(c: Pick<Change, 'root' | 'path'>) {
+  return `${changeKey(c)}\0:index`;
+}
+
+/** Split rows and index rows have their own selection, separate from the local file. */
 export function rowKey(c: Change & { inclusionKey?: string }) {
   return c.inclusionKey ?? changeKey(c);
 }
@@ -131,11 +151,14 @@ export interface ChunkPick {
 }
 
 export interface CommitRequest {
+  fixupHash?: string;
+  commitAll?: boolean;
   message: string;
   amend: boolean;
   amendHash?: string;
   amendRoot?: string;
   expectedHead?: string;
+  expectedHeads?: Record<string, string | undefined>;
   staging?: boolean;
   push: boolean;
   keys: string[];

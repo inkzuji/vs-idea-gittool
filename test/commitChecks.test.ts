@@ -643,8 +643,8 @@ test('configureCommitChecks toggles only the changed settings at workspace level
   f.answers.quickPick = undefined;
   await configureCommitChecks();
   assert.ok(!f.calls.some(c => c.startsWith('update:')), 'Escape changes nothing');
-  assert.deepEqual(f.picks[0].map(i => i.label), ['Reformat Code', 'Optimize Imports', 'Analyze Code (VS Code Errors)', 'Check New TODOs', 'Choose a VS Code Task at Commit Time', 'Run Advanced Checks After Commit']);
-  assert.deepEqual(f.picks[0].map(i => i.picked), [true, false, false, false, false, false]);
+  assert.deepEqual(f.picks[0].map(i => i.label), ['Reformat Code', 'Optimize Imports', 'Rearrange Code', 'Cleanup', 'Update Copyright', 'Check Dependency Diagnostics', 'Analyze Code (VS Code Errors)', 'Check New TODOs', 'Choose a VS Code Task at Commit Time', 'Run Advanced Checks After Commit']);
+  assert.deepEqual(f.picks[0].map(i => i.picked), [true, false, false, false, false, false, false, false, false, false]);
 
   f.answers.quickPick = [{ key: 'analyze' }, { key: 'todo' }, { key: 'reformat' }];
   await configureCommitChecks();

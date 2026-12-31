@@ -55,7 +55,7 @@
       },
       "ideagittool.annotate.ignoreWhitespace": {
         "type": "boolean",
-        "default": false,
+        "default": true,
         "description": "Annotate with Git Blame: ignore whitespace changes (-w)."
       },
       "ideagittool.annotate.detectMovementsWithinFile": {
@@ -76,6 +76,7 @@
     }
   },
   "commands": [
+    { "command": "ideagittool.log.command", "title": "Show Git Log for Command…", "category": "IdeaGitTool" },
     {
       "command": "ideagittool.showLog",
       "title": "Show Git Log",

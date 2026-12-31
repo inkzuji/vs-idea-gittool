@@ -81,3 +81,17 @@
   user-select: none;
   opacity: 0.8;
 }
+
+.version-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-rows: 32px minmax(0, 1fr);
+  height: calc(90vh - 156px);
+  align-items: center;
+  text-align: center;
+}
+.version-pane { height: 100%; overflow: hidden; text-align: left; border: 1px solid var(--vscode-panel-border); }
+.version-pane .cm-editor { height: 100%; background: var(--vscode-editor-background); color: var(--vscode-editor-foreground); }
+.version-pane .cm-scroller { font: var(--vscode-editor-font-size) / 1.55 var(--vscode-editor-font-family); }
+.version-pane .cm-gutters { color: var(--vscode-editorLineNumber-foreground); background: var(--vscode-editorGutter-background); }
+.version-pane .cm-content { caret-color: var(--vscode-editorCursor-foreground); }

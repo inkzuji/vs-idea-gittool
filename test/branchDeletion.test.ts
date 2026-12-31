@@ -12,7 +12,7 @@ import { Repository } from '../src/git/repository';
 import { initWebviewHost, WebviewConnection } from '../src/host/webviewHost';
 import { EMPTY_FILTERS } from '../src/features/log/filters';
 import { LogTab } from '../src/features/log/logTab';
-import { deleteBranches, DeleteTarget } from '../src/features/ops/branchDeletion';
+import { deleteBranches, DeleteTarget, restoreDeletedBranch } from '../src/features/ops/branchDeletion';
 
 async function fixture() {
   const root = mkdtempSync(join(tmpdir(), 'igt-delete-'));
@@ -32,6 +32,7 @@ async function fixture() {
   const exists = (name: string) => !!git('branch', '--list', name);
   const prompts: string[] = [];
   const dialogs: { title: string; buttons: string[] }[] = [];
+  const actions: string[][] = [];
   const reports: string[] = [];
   const options = { accept: 'Delete', restore: false, onConfirm: () => {} };
   const report = (message: string) => { reports.push(message); return options.restore ? 'Restore Local Branches' : undefined; };
@@ -43,10 +44,10 @@ async function fixture() {
       options.onConfirm();
       return buttons.find(b => b.title === options.accept);
     },
-    showInformationMessage: report,
+    showInformationMessage(message: string, ...choices: string[]) { actions.push(choices); return report(message); },
     withProgress: (_opts: unknown, fn: Function) => fn({ report() {} }, {}),
   });
-  return { run: (...items: DeleteTarget[]) => deleteBranches(ctx, items), ctx, local, remote, git, commit, server, exists, prompts, dialogs, reports, options, repo };
+  return { run: (...items: DeleteTarget[]) => deleteBranches(ctx, items), ctx, local, remote, git, commit, server, exists, prompts, dialogs, reports, actions, options, repo };
 }
 
 test('the log webview deletes selected local branches in one request', async t => {
@@ -78,20 +79,20 @@ test('the log webview deletes selected local branches in one request', async t =
   const params = ['first', 'second'].map(name => ({ ...local(name), hash }));
   await receive({ type: 'req', id: 1, method: 'deleteBranches', params });
   assert.deepEqual(replies, [{ type: 'res', id: 1, result: null }]);
-  assert.deepEqual(dialogs, [{ title: 'Delete Local Branches', buttons: ['Delete All', 'Cancel'] }]);
-  assert.deepEqual(prompts, ['first\nsecond']);
+  assert.deepEqual(dialogs, []);
+  assert.deepEqual(prompts, []);
   assert.ok(!exists('first') && !exists('second') && exists('main'));
 });
 
-test('single local deletion shows the full branch name without the repository path', async () => {
-  const { git, run, options, local, prompts, dialogs, exists } = await fixture();
+test('single local deletion reports the full name and offers restore after deletion', async () => {
+  const { git, run, local, reports, actions, dialogs, exists } = await fixture();
   const name = 'fix/nested-topic';
   git('branch', name);
-  options.accept = '';
   await run(local(name));
-  assert.deepEqual(dialogs, [{ title: 'Delete Local Branch', buttons: ['Delete', 'Cancel'] }]);
-  assert.deepEqual(prompts, ['fix/nested-topic']);
-  assert.ok(exists(name));
+  assert.deepEqual(dialogs, []);
+  assert.ok(reports[0].includes(name));
+  assert.deepEqual(actions[0], ['Restore Local Branches']);
+  assert.ok(!exists(name));
 });
 
 test('repository labels hide parent directories and distinguish equal names', () => {
@@ -101,42 +102,42 @@ test('repository labels hide parent directories and distinguish equal names', ()
   assert.deepEqual(repos.map(r => repositoryLabel(r, repos)), ['repo (1)', 'other', 'repo (2)']);
 });
 
-test('cancel does not mutate refs; duplicate selections prompt and delete once, skipping current and missing', async () => {
-  const { git, run, options, local, exists, prompts, reports } = await fixture();
+test('current and protected refs block the entire selection, duplicates delete once', async () => {
+  const { git, run, local, remote, exists, reports } = await fixture();
   git('branch', 'a');
-  git('branch', 'b');
-  options.accept = '';
-  await run(local('a'), local('b'));
-  assert.ok(exists('a') && exists('b'));
-  assert.equal(reports.length, 0);
-  options.accept = 'Delete All';
-  await run(local('a'), local('a'), local('b'), local('main'), local('missing'));
-  assert.equal(prompts.length, 2);
-  assert.equal(prompts[1], 'a\nb\nSkipped: 2');
-  assert.deepEqual(reports, ['Deleted: 2. Skipped: 0. Unavailable or failed: 2.']);
-  assert.ok(exists('main') && !exists('a') && !exists('b'));
+  git('push', '-q', 'origin', 'main');
+  await run(local('a'), local('main'));
+  assert.ok(exists('a'));
+  await run(local('a'), remote('main'));
+  assert.match(reports[1], /Protected branch/);
+  assert.ok(exists('a'));
+  await run(local('a'), local('a'));
+  assert.ok(!exists('a'));
+  assert.equal(reports.length, 3);
 });
 
-test('only explicit force removes an unmerged branch; a moved branch is protected', async () => {
-  const { git, run, options, local, exists, commit, prompts, dialogs } = await fixture();
-  git('branch', 'safe');
+test('gone upstream requires explicit force confirmation and preserves review and restore', async () => {
+  const { git, run, local, exists, commit, reports, dialogs, prompts, actions, options } = await fixture();
   git('checkout', '-qb', 'topic');
   commit();
+  const tip = git('rev-parse', 'HEAD');
+  git('push', '-qu', 'origin', 'topic');
   git('checkout', '-q', 'main');
-  options.accept = 'Delete Merged Only (1)';
-  await run(local('safe'), local('topic'));
-  assert.deepEqual(dialogs[0], { title: 'Delete Local Branches', buttons: ['Delete Merged Only (1)', 'Force Delete All', 'Cancel'] });
-  assert.doesNotMatch(prompts[0], /remote/i);
-  assert.ok(!exists('safe') && exists('topic'));
-  assert.match(prompts[0], /1 unmerged commit$/);
-  options.accept = 'Force Delete All';
-  options.onConfirm = () => git('branch', '-f', 'topic', 'main');
+  git('push', 'origin', '--delete', 'topic');
+  git('branch', 'merged');
+  await run(local('merged'), local('topic'));
+  assert.ok(exists('merged') && exists('topic'));
+  assert.deepEqual(dialogs[0].buttons, ['Force Delete', 'Cancel']);
+  assert.match(prompts[0], /topic/);
+  assert.ok(prompts[0].includes(tip.slice(0, 7)) && prompts[0].includes('change'));
+  options.accept = 'Force Delete';
+  options.restore = true;
   await run(local('topic'));
-  assert.ok(exists('topic'));
-  options.onConfirm = () => {};
-  git('checkout', '-q', 'topic');
-  commit();
-  git('checkout', '-q', 'main');
+  assert.match(reports[0], /Unmerged commits/);
+  assert.deepEqual(actions[0], ['Restore Local Branches', 'View Commits']);
+  assert.equal(git('rev-parse', 'topic'), tip);
+  assert.equal(git('config', 'branch.topic.merge'), 'refs/heads/topic');
+  options.restore = false;
   await run(local('topic'));
   assert.ok(!exists('topic'));
 });
@@ -156,7 +157,7 @@ test('restore recreates local tips and tracking without deleting their remote', 
   assert.equal(git('rev-parse', '--abbrev-ref', 'topic@{u}'), 'origin/other');
 });
 
-test('deleting tracked local branches lists only their names and preserves all remote tips', async t => {
+test('deleting tracked local branches preserves all remote tips', async t => {
   const bundle = getTranslationBundle();
   t.after(() => setTranslationBundle(bundle));
   setTranslationBundle(JSON.parse(readFileSync('l10n/bundle.l10n.zh-cn.json', 'utf8')));
@@ -168,8 +169,8 @@ test('deleting tracked local branches lists only their names and preserves all r
   const trackingRefs = git('for-each-ref', 'refs/remotes');
   options.accept = '全部删除';
   await run(...names.map(local));
-  assert.deepEqual(dialogs, [{ title: '删除本地分支', buttons: ['全部删除', '取消'] }]);
-  assert.deepEqual(prompts, [names.join('\n')]);
+  assert.deepEqual(dialogs, []);
+  assert.deepEqual(prompts, []);
   assert.ok(names.every(name => !exists(name)));
   assert.equal(git('-C', server, 'show-ref', '--heads'), remoteTips);
   assert.equal(git('for-each-ref', 'refs/remotes'), trackingRefs);
@@ -213,9 +214,9 @@ test('one push handles partial success, a stale lease, a same-name tag and unsel
   await run(remote('a'), remote('b'));
   assert.equal(prompts.length, 1);
   assert.equal(pushes, 1);
-  assert.equal(prompts[0], 'origin/a\norigin/b');
+  assert.ok(prompts[0].startsWith('origin/a\norigin/b'));
   assert.ok(!prompts[0].includes(repo.root));
-  assert.deepEqual(reports, ['Deleted: 1. Skipped: 0. Unavailable or failed: 1.']);
+  assert.match(reports[0], /origin\/b/);
   assert.equal(git('-C', server, 'branch', '--list', 'a'), '');
   assert.equal(git('-C', server, 'rev-parse', 'refs/heads/b'), git('rev-parse', 'main'));
   assert.equal(git('-C', server, 'tag', '--list', 'a'), 'a');
@@ -226,21 +227,63 @@ test('one push handles partial success, a stale lease, a same-name tag and unsel
 });
 
 
-test('mixed selection does not treat an upstream marked for deletion as a backup', async () => {
-  const { git, run, remote, local, prompts, options, commit, exists, server } = await fixture();
+test('cancelling a mixed deletion leaves both the local and remote refs untouched', async () => {
+  const { git, run, remote, local, prompts, options, actions, exists, server } = await fixture();
+  git('branch', 'topic');
+  git('push', '-qu', 'origin', 'topic');
+  options.accept = 'Cancel';
+  await run(local('topic'), remote('topic'));
+  assert.deepEqual(prompts, ['origin/topic']);
+  assert.deepEqual(actions, []);
+  assert.ok(exists('topic'));
+  assert.ok(git('-C', server, 'branch', '--list', 'topic'));
+});
+
+test('cancelling the final force prompt leaves the previously confirmed remote intact', async () => {
+  const { git, run, remote, local, prompts, options, exists, server, commit } = await fixture();
+  git('push', '-q', 'origin', 'HEAD:other');
+  git('checkout', '-qb', 'topic');
+  commit();
+  git('checkout', '-q', 'main');
+  options.accept = 'Delete';
+  await run(local('topic'), remote('other'));
+  assert.equal(prompts.length, 2);
+  assert.ok(exists('topic'));
+  assert.ok(git('-C', server, 'branch', '--list', 'other'));
+});
+
+test('deleting both copies of a topic checks unmerged commits against HEAD before either deletion', async () => {
+  const { git, run, remote, local, prompts, exists, server, commit } = await fixture();
   git('checkout', '-qb', 'topic');
   commit();
   git('push', '-qu', 'origin', 'topic');
   git('checkout', '-q', 'main');
-  options.accept = 'Delete merged local (0) and remote (1)';
   await run(local('topic'), remote('topic'));
-  assert.equal(prompts.length, 1);
-  assert.match(prompts[0], /1 unmerged commit\n/);
+  assert.equal(prompts.length, 2);
+  assert.match(prompts[1], /change/);
   assert.ok(exists('topic'));
+  assert.ok(git('-C', server, 'branch', '--list', 'topic'));
+});
+
+test('explicit force approval deletes a topic ahead of its selected upstream and restore preserves tracking', async () => {
+  const { git, run, remote, local, options, exists, server, commit } = await fixture();
+  git('checkout', '-qb', 'topic');
+  git('push', '-qu', 'origin', 'topic');
+  commit();
+  const tip = git('rev-parse', 'HEAD');
+  git('checkout', '-q', 'main');
+  options.restore = true;
+  let prompts = 0;
+  options.onConfirm = () => { options.accept = ++prompts === 1 ? 'Delete' : 'Force Delete'; };
+  await run(local('topic'), remote('topic'));
+  assert.equal(prompts, 2);
+  assert.ok(exists('topic'));
+  assert.equal(git('rev-parse', 'topic'), tip);
+  assert.equal(git('config', 'branch.topic.merge'), 'refs/heads/topic');
   assert.equal(git('-C', server, 'branch', '--list', 'topic'), '');
 });
 
-test('same branch name in two repositories prompts once and refreshes each repository once', async () => {
+test('same branch name in two repositories refreshes each repository once', async () => {
   const a = await fixture();
   const b = await fixture();
   let refreshes = 0;
@@ -252,32 +295,58 @@ test('same branch name in two repositories prompts once and refreshes each repos
   const ctx = { repos: { get: (root: string) => [a.repo, b.repo].find(r => r.root === root) } } as unknown as Ctx;
   b.options.accept = 'Delete All';
   await deleteBranches(ctx, [a.local('topic'), b.local('topic')]);
-  assert.equal(b.prompts.length, 1);
-  assert.equal(b.prompts[0], `${a.repo.name} · topic\n${b.repo.name} · topic`);
+  assert.equal(b.prompts.length, 0);
   assert.equal(refreshes, 2);
   assert.ok(!a.exists('topic') && !b.exists('topic'));
 });
 
 
-test('deletion translates zero, one and many unmerged commits and the complete skipped count', async t => {
-  const bundle = getTranslationBundle();
-  t.after(() => setTranslationBundle(bundle));
-  const { git, commit, run, options, local, prompts } = await fixture();
-  git('branch', 'safe');
-  git('checkout', '-qb', 'many');
-  commit();
-  git('branch', 'one');
+test('a ref moved during ordinary deletion is never force deleted', async () => {
+  const { git, run, local, commit, repo, exists, options } = await fixture();
+  options.accept = 'Force Delete';
+  git('checkout', '-qb', 'topic');
   commit();
   git('checkout', '-q', 'main');
-  options.accept = '';
-  const targets = ['safe', 'one', 'many', 'missing'].map(local);
-  await run(...targets);
-  assert.ok(prompts[0].endsWith('safe\none — 1 unmerged commit\nmany — 2 unmerged commits\nSkipped: 1'));
-  setTranslationBundle({
-    '{0} — {1} unmerged commit': '{0} — 有 {1} 个未合并提交',
-    '{0} — {1} unmerged commits': '{0} — 有 {1} 个未合并提交',
-    'Skipped: {0}': '已跳过 {0} 个',
-  });
-  await run(...targets);
-  assert.ok(prompts[1].endsWith('safe\none — 有 1 个未合并提交\nmany — 有 2 个未合并提交\n已跳过 1 个'));
+  const exec = repo.exec.bind(repo);
+  repo.exec = async (args, opts) => {
+    const res = await exec(args, opts);
+    if (args[0] === 'branch' && args[1] === '-d') git('branch', '-f', 'topic', 'main');
+    return res;
+  };
+  await run(local('topic'));
+  assert.ok(exists('topic'));
+});
+
+test('remote deletion can include tracking local branches only on explicit choice', async () => {
+  const { git, run, remote, options, exists, server } = await fixture();
+  git('branch', 'topic');
+  git('push', '-qu', 'origin', 'topic');
+  options.accept = 'Also Delete Tracking Branches';
+  await run(remote('topic'));
+  assert.ok(!exists('topic'));
+  assert.equal(git('-C', server, 'branch', '--list', 'topic'), '');
+});
+
+test('already absent remote prunes only the matching stale ref', async () => {
+  const { git, run, remote, server } = await fixture();
+  git('push', '-q', 'origin', 'HEAD:topic', 'HEAD:other');
+  git('-C', server, 'branch', '-D', 'topic', 'other');
+  await run(remote('topic'));
+  assert.equal(git('branch', '-r', '--list', 'origin/topic'), '');
+  assert.ok(git('branch', '-r', '--list', 'origin/other'));
+});
+
+test('restoring after notification dismissal preserves a newly created same-name branch', async () => {
+  const { ctx, git, run, local, commit } = await fixture();
+  git('branch', 'recover');
+  const tip = git('rev-parse', 'HEAD');
+  await run(local('recover'));
+  commit();
+  git('branch', 'recover');
+  Object.assign(vscode.window, { showQuickPick: async (items: unknown[]) => items[0] });
+  await restoreDeletedBranch(ctx);
+  assert.equal(git('rev-parse', 'recover'), git('rev-parse', 'HEAD'));
+  git('branch', '-m', 'recover', 'new-name');
+  await restoreDeletedBranch(ctx);
+  assert.equal(git('rev-parse', 'recover'), tip);
 });

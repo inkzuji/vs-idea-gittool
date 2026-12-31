@@ -1,4 +1,9 @@
 {
+  "commands": [
+    { "command": "ideagittool.openExclude", "title": "Open Git Exclude File", "category": "IdeaGitTool" },
+    { "command": "ideagittool.github.connect", "title": "Connect to GitHub…", "category": "IdeaGitTool" },
+    { "command": "ideagittool.worktrees.review", "title": "Open Review", "category": "IdeaGitTool" }
+  ],
   "submenus": [
     {
       "id": "ideagittool.git.file",
@@ -6,7 +11,10 @@
     }
   ],
   "menus": {
+    "commandPalette": [{ "command": "ideagittool.worktrees.review", "when": "false" }],
+    "view/item/context": [{ "command": "ideagittool.worktrees.review", "when": "view == ideagittool.worktrees && viewItem =~ /reviewable/", "group": "1_open@2" }],
     "ideagittool.git.file": [
+      { "command": "ideagittool.openExclude", "group": "1_file@4" },
       {
         "command": "ideagittool.commit",
         "group": "1_file@1"

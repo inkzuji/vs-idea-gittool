@@ -1,3 +1,4 @@
+import { pushChanges, PushChange, showPushChange } from './changes';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
 import { Ctx } from '../../context';
@@ -75,7 +76,7 @@ export async function updateProjectCommand(ctx: Ctx, arg?: RootArg & { method?: 
   if (!arg?.method && settings().get<boolean>('update.showDialog', true)) {
     const r = await showDialog<UpdateDialogResult>(
       'ops.update',
-      { method, saveChanges: settings().get('update.saveChangesPolicy', 'stash'), repos: repos.map(r => r.name), canReset: repos.length === 1 },
+      { method, saveChanges: settings().get('update.saveChangesPolicy', 'shelve'), repos: repos.map(r => r.name), canReset: repos.length === 1 },
       { title: translate('Update Project') },
     );
     if (!r) return;
@@ -111,7 +112,7 @@ export async function updateProjectCommand(ctx: Ctx, arg?: RootArg & { method?: 
         else forcePushedDetected.delete(repo.root);
         results.push({ repo, res });
         if (res.outcome.kind === 'success' || res.outcome.kind === 'skipped') {
-          recordUpdate(repo, res.outcome.kind === 'skipped' ? 'skipped' : 'updated', res.commits, res.before, res.after, res.outcome.kind === 'skipped' ? skipReason(res.outcome.reason) : undefined);
+          recordUpdate(repo, res.outcome.kind === 'skipped' ? 'skipped' : 'updated', res.commits, res.before, res.after, res.outcome.kind === 'skipped' ? skipReason(res.outcome.reason) : undefined, { upstreamTip: res.upstreamTip });
         }
       }
     },
@@ -169,7 +170,7 @@ export async function updateProjectCommand(ctx: Ctx, arg?: RootArg & { method?: 
     return;
   }
   const a = await vscode.window.showInformationMessage(`${translate('{0}: {1}', title, updateSummary(files, commits))}${skippedText}`, translate('View Commits'));
-  if (a) void vscode.commands.executeCommand('ideagittool.compareRefs', { root: first.repo.root, ref: first.res.after, with: first.res.before });
+  if (a) void vscode.commands.executeCommand('ideagittool.compareRefs', { root: first.repo.root, ref: first.res.upstreamTip ?? first.res.after, with: first.res.before });
 }
 
 /** updateRepository stopped because the user chose to recover the force-pushed branch. */
@@ -231,7 +232,7 @@ export async function resetToRemoteCommand(ctx: Ctx, arg?: RootArg) {
   }
   forcePushedDetected.delete(repo.root);
   const dropped = res.before && res.after ? await countCommits(repo, res.after, res.before) : 0;
-  recordUpdate(repo, 'reset', 0, res.before, res.after, upstream, dropped);
+  recordUpdate(repo, 'reset', 0, res.before, res.after, upstream, { dropped });
   void vscode.window.showInformationMessage(res.before === res.after ? translate('All files are up-to-date') : translate('Project updated: {0} was reset to {1}', branch, upstream));
 }
 
@@ -270,7 +271,7 @@ export async function updateForcePushedBranchCommand(ctx: Ctx, arg?: RootArg & {
           await reportOutcome(repo, r.update.outcome, { operation: 'update', failedTitle: translate('Update failed') });
         }
         await reportRestore(repo, saver, 'update', r.update.restore, r.update.savedChangesKept ?? false);
-        recordUpdate(repo, r.update.outcome.kind === 'success' ? 'updated' : 'failed', r.update.commits, r.update.before, r.update.after, translate('Updated regularly: the local commits include merge commits'));
+        recordUpdate(repo, r.update.outcome.kind === 'success' ? 'updated' : 'failed', r.update.commits, r.update.before, r.update.after, translate('Updated regularly: the local commits include merge commits'), { upstreamTip: r.update.upstreamTip });
       } else if (r.result === 'incomplete') {
         anyError = true;
         void vscode.window.showWarningMessage(translate('Not all local commits were cherry-picked from {0} branch', r.backup ?? ''));
@@ -283,7 +284,7 @@ export async function updateForcePushedBranchCommand(ctx: Ctx, arg?: RootArg & {
       } else {
         forcePushedDetected.delete(repo.root);
         await reportRestore(repo, saver, 'update', r.restore, r.restore?.kind === 'error');
-        recordUpdate(repo, 'recovered', r.localCommits ?? 0, before, repo.info.headHash, forcePushed ? `${forcePushed.oldHash.slice(0, 8)} → ${forcePushed.newHash.slice(0, 8)}` : undefined);
+        recordUpdate(repo, 'recovered', r.localCommits ?? 0, before, repo.info.headHash, forcePushed ? `${forcePushed.oldHash.slice(0, 8)} → ${forcePushed.newHash.slice(0, 8)}` : undefined, { upstreamTip: r.upstreamTip });
       }
     }
   });
@@ -301,6 +302,7 @@ export interface UpdateRecord {
   /** HEAD before and after the update. */
   before?: string;
   after?: string;
+  upstreamTip?: string;
   /** Skip reason, error, backup branch, the upstream of a reset… */
   detail?: string;
   /** Commits dropped by a reset to the remote branch. */
@@ -318,9 +320,9 @@ export function recordUpdate(
   before?: string,
   after?: string,
   detail?: string,
-  dropped?: number,
+  extra: Pick<UpdateRecord, 'dropped' | 'upstreamTip'> = {},
 ) {
-  updateRecords.set(repo.root, { root: repo.root, name: repo.name, result, commits, before, after, detail, dropped, time: Date.now() });
+  updateRecords.set(repo.root, { root: repo.root, name: repo.name, result, commits, before, after, detail, ...extra, time: Date.now() });
 }
 
 /** The records of the current session. */
@@ -356,11 +358,17 @@ function commitCount(n: number): string {
   return n === 1 ? translate('1 commit') : translate('{0} commits', n);
 }
 
-/**
- * IntelliJ's "Update Info": the commits of the last update per repository. Each entry shows the result
- * of one repository; choosing one opens the commits between its positions before and after the update
- * with the files they changed.
- */
+/** Rebased local commits and the merge commit itself are not incoming changes. */
+export async function incomingCommits(repo: Repository, record: UpdateRecord) {
+  const tip = record.upstreamTip ?? record.after;
+  if (!record.before || !tip || record.before === tip || !['updated', 'reset', 'recovered'].includes(record.result)) return [];
+  const out = await repo.execText(['log', '--topo-order', '--format=%H%x00%an%x00%s', record.before + '..' + tip, '--'], { quiet: true });
+  return out.split('\n').filter(Boolean).map(line => {
+    const [hash, author, subject] = line.split('\0');
+    return { hash, author, subject };
+  });
+}
+
 export async function updateInfoCommand(ctx?: Ctx) {
   await ctx?.repos.ready();
   const records = updateInfoRecords();
@@ -368,18 +376,43 @@ export async function updateInfoCommand(ctx?: Ctx) {
     void vscode.window.showInformationMessage(translate('No updates have been performed in this session yet'));
     return;
   }
+  if (ctx && typeof vscode.window.createWebviewPanel === 'function') {
+    const roots = records.map(r => ({ ...r, summary: updateRecordText(r) }));
+    const repository = (root: string) => {
+      const repo = ctx.repos.get(root);
+      if (!repo || !records.some(r => r.root === root)) throw new Error(translate('The repository is not available any more'));
+      return repo;
+    };
+    await showDialog('ops.updateInfo', { roots }, {
+      title: translate('Update Info'),
+      handlers: {
+        commits: async ({ root }: { root: string }) => {
+          const repo = repository(root);
+          const r = records.find(record => record.root === root)!;
+          return incomingCommits(repo, r);
+        },
+        files: ({ root, hashes }: { root: string; hashes: string[] }) => pushChanges(repository(root), hashes),
+        showDiff: (change: PushChange) => showPushChange(change),
+      },
+    });
+    return;
+  }
   const pick = await vscode.window.showQuickPick(
-    records.map(r => ({
-      label: r.name,
-      description: updateRecordText(r),
-      detail: r.before && r.after && r.before !== r.after ? `${r.before.slice(0, 8)} → ${r.after.slice(0, 8)}` : undefined,
-      record: r,
-    })),
+    records.map(r => {
+      const tip = r.upstreamTip ?? r.after;
+      return {
+        label: r.name,
+        description: updateRecordText(r),
+        detail: r.before && tip && r.before !== tip ? `${r.before.slice(0, 8)} → ${tip.slice(0, 8)}` : undefined,
+        record: r,
+      };
+    }),
     { title: translate('Update Info'), placeHolder: translate('Updates of this session. Select a repository to see the commits of its update.') },
   );
   if (!pick) return;
   const r = pick.record;
-  if (r.before && r.after && r.before !== r.after) {
-    void vscode.commands.executeCommand('ideagittool.compareRefs', { root: r.root, ref: r.after, with: r.before });
+  const tip = r.upstreamTip ?? r.after;
+  if (r.before && tip && r.before !== tip) {
+    void vscode.commands.executeCommand('ideagittool.compareRefs', { root: r.root, ref: tip, with: r.before });
   }
 }

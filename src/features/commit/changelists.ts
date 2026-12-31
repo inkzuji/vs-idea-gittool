@@ -78,14 +78,14 @@ export class ChangeLists {
   }
 
   /** Synchronizes with the current local changes. Returns changelists with their changes. */
-  sync(changes: Change[], unversioned: Change[]): (ChangeListInfo & { changes: Change[] })[] {
+  sync(changes: Change[], unversioned: Change[], stagedKeys?: Set<string>): (ChangeListInfo & { changes: Change[] })[] {
     const keys = new Set<string>();
     let dirty = false;
     for (const c of changes) {
       const k = changeKey(c);
       keys.add(k);
       // IdeaGitTool starts with nothing included (no check marks), unless `ideagittool.commit.includeActiveChangelist`.
-      if (this.autoInclude && !this.seen.has(k) && this.listOf(k) === this.activeId) this.included.add(k);
+      if (!stagedKeys && this.autoInclude && !this.seen.has(k) && this.listOf(k) === this.activeId) this.included.add(k);
       // A change stays in its changelist when another list becomes active.
       const id = this.assignment.get(k);
       if (!id || !this.lists.some(l => l.id === id)) {
@@ -94,7 +94,14 @@ export class ChangeLists {
       }
     }
     for (const c of unversioned) keys.add(changeKey(c));
-    for (const k of [...this.included]) if (!keys.has(k)) this.included.delete(k);
+    for (const k of this.included) {
+      if (stagedKeys) {
+        if (!stagedKeys.has(k)) this.included.delete(k);
+        continue;
+      }
+      const file = k.slice(0, k.lastIndexOf('\0'));
+      if (!keys.has(k) && !(keys.has(file) && this.chunks.has(k))) this.included.delete(k);
+    }
     this.seen = keys;
     for (const k of [...this.assignment.keys()]) {
       if (!keys.has(k)) {

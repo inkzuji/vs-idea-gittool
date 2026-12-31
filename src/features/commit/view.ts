@@ -1,14 +1,18 @@
+import { configureSigning } from './signing';
+import { autosquashSelected } from '../ops/engine';
+import { pendingPickProblem, reportAutosquash } from '../ops/history';
+import { ensureUnprotected } from '../ops/protection';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
 import { Ctx } from '../../context';
 import { Repository } from '../../git/repository';
-import { openChangeDiff, REV_EMPTY, REV_INDEX, shortHash, toGitUri } from '../../host/gitContent';
+import { openChangeDiff, openMultiDiff, REV_INDEX, REV_EMPTY, shortHash, toGitUri } from '../../host/gitContent';
 import { showDialog } from '../../host/dialog';
 import { ask, notifySuccess, notifyWarning, withProgress } from '../../host/ui';
 import { CancelledError, Handler, showError, WebviewConnection } from '../../host/webviewHost';
-import { changeKey, ChunkEditorState, ChunkPick, CommitChunk, CommitOptionsState, CommitRepoInfo, CommitViewState, isStaged, StagedInfo, StashInfo, ViewSettings } from '../../shared/commitProtocol';
+import { changeKey, ChunkEditorState, ChunkPick, CommitChunk, CommitOptionsState, CommitRepoInfo, CommitRequest, FixupTarget, CommitViewState, isStaged, stagedKey, StagedInfo, StashInfo, ViewSettings } from '../../shared/commitProtocol';
 import { Change } from '../../shared/types';
 import { AiCommitAssistant, AiResult } from './ai';
 import { changelistDisplayName, ChangeLists, DEFAULT_CHANGELIST_NAME } from './changelists';
@@ -29,6 +33,7 @@ import {
   rollbackChanges,
   stashFiles,
   StashFile,
+  verifyAmendHead,
   verifyAmendTarget,
 } from './gitOps';
 import { createPatchDialog, rebasePatchPaths, reversePatch } from './patchDialog';
@@ -38,22 +43,16 @@ const SETTINGS_KEY = 'ideagittool.commitView.settings';
 const OPTIONS_KEY = 'ideagittool.commit.options';
 const HISTORY_KEY = 'ideagittool.commit.messageHistory';
 const DRAFT_KEY = 'ideagittool.commit.draft';
-/** Editable documents of staged file versions ("Compare HEAD, Staged and Local Versions"). */
-export const INDEX_SCHEME = 'ideagittool-index';
-
-function indexUri(root: string, relPath: string): vscode.Uri {
-  return vscode.Uri.file(path.join(root, relPath)).with({ scheme: INDEX_SCHEME, query: JSON.stringify({ root, path: relPath }) });
-}
 
 function unsupportedFile() {
   return new Error(translate('Select a modified UTF-8 text file without filters to edit individual changes.'));
 }
 
-const DEFAULT_SETTINGS: ViewSettings = { stagingArea: false, groupByDirectory: false, groupByRepository: true, showIgnored: false, doubleClick: 'diff', showDiffPreview: false, showRecycledShelves: false };
+const DEFAULT_SETTINGS: ViewSettings = { stagingArea: false, groupByDirectory: false, groupByRepository: true, showIgnored: false, doubleClick: 'diff', showDiffPreview: false, showRecycledShelves: false, stashPreview: true };
 
 /** The index side of a staged change: what "Staged" shows in staging area mode. */
 function stagedInfo(c: Change): StagedInfo {
-  return { root: c.root, path: c.path, oldPath: c.oldPath, status: (c.index === 'A' ? 'A' : c.index === 'D' ? 'D' : c.index === 'R' ? 'R' : c.index === 'C' ? 'C' : 'M') as StagedInfo['status'] };
+  return { inclusionKey: stagedKey(c), root: c.root, path: c.path, oldPath: c.oldPath, status: (c.index === 'A' ? 'A' : c.index === 'D' ? 'D' : c.index === 'R' ? 'R' : c.index === 'C' ? 'C' : 'M') as StagedInfo['status'] };
 }
 
 /**
@@ -69,13 +68,25 @@ export class CommitView implements vscode.WebviewViewProvider {
   private changeByKey = new Map<string, Change>();
   private lastState: CommitViewState | undefined;
   private pushTimer: NodeJS.Timeout | undefined;
-  /** Requested from "Commit File…": select these files once the view is ready. */
+  private fixup?: FixupTarget;
+
+  async startFixup(target: FixupTarget) {
+    this.fixup = target;
+    this.buildState();
+    const selected = this.changelists.getIncluded().filter(k => this.changeByKey.get(k)?.root === target.root);
+    this.changelists.setIncludedExactly(selected);
+    await this.reveal('commit');
+    this.schedulePush();
+  }
+
   private pendingInclude: string[] | undefined;
 
   constructor(private readonly ctx: Ctx) {
     const ext = ctx.extension;
     this.changelists = new ChangeLists(ext.workspaceState);
-    this.shelf = new Shelf(ext.storageUri ?? ext.globalStorageUri);
+    const location = ext.workspaceState.get<string>('ideagittool.shelfStorage');
+    this.shelf = new Shelf(location ? vscode.Uri.file(location) : ext.storageUri ?? ext.globalStorageUri, !!location);
+    if (this.shelf.error) void vscode.window.showWarningMessage(this.shelf.error.message);
     this.conflicts = new ConflictsController(ctx);
     this.ai = new AiCommitAssistant(ctx, (n, d) => this.post(n, d), keys => this.changes(keys), changes => this.byRepo(changes));
     ctx.repos.onDidChangeRepository(() => this.schedulePush());
@@ -85,35 +96,7 @@ export class CommitView implements vscode.WebviewViewProvider {
     vscode.workspace.onDidChangeConfiguration(e => {
       if (e.affectsConfiguration('ideagittool')) this.schedulePush();
     });
-    const indexChanges = new vscode.EventEmitter<vscode.FileChangeEvent[]>();
-    ctx.extension.subscriptions.push(
-      indexChanges,
-      // Staged versions as editable documents: Save writes the text into the index (see compareVersions).
-      vscode.workspace.registerFileSystemProvider(
-        INDEX_SCHEME,
-        {
-          onDidChangeFile: indexChanges.event,
-          stat: async uri => ({ type: vscode.FileType.File, ctime: 0, mtime: 0, size: (await this.readIndexDocument(uri)).length }),
-          readFile: async uri => new TextEncoder().encode(await this.readIndexDocument(uri)),
-          writeFile: async (uri, content) => {
-            await this.writeIndexDocument(uri, content);
-            indexChanges.fire([{ type: vscode.FileChangeType.Changed, uri }]);
-          },
-          watch: () => ({ dispose: () => undefined }),
-          readDirectory: async () => [],
-          createDirectory(): void {
-            throw vscode.FileSystemError.NoPermissions();
-          },
-          delete(): void {
-            throw vscode.FileSystemError.NoPermissions();
-          },
-          rename(): void {
-            throw vscode.FileSystemError.NoPermissions();
-          },
-        } satisfies vscode.FileSystemProvider,
-        { isCaseSensitive: true },
-      ),
-    );
+
   }
 
   get settings(): ViewSettings {
@@ -193,8 +176,26 @@ export class CommitView implements vscode.WebviewViewProvider {
     this.view.badge = count > 0 ? { value: count, tooltip: translate('{0} changes', count) } : undefined;
   }
 
-  /** Includes exactly these files into the commit and focuses the message (Commit File…). */
+  async openCommit() {
+    const state = this.buildState();
+    if (!this.fixup && !state.included.length) {
+      const active = state.changelists.find(l => l.isDefault);
+      const split = new Set(state.mixed?.map(key => key.slice(0, key.lastIndexOf('\0'))));
+      const keys = state.settings.stagingArea ? state.staged.map(stagedKey) : active?.changes
+        .filter(c => c.inclusionKey || !split.has(changeKey(c)))
+        .map(c => c.inclusionKey ?? changeKey(c));
+      if (keys?.length) this.changelists.setIncludedExactly(keys);
+    }
+    await this.reveal('commit');
+    this.post('focusMessage');
+  }
+
   async commitFiles(keys: string[]) {
+    this.fixup = undefined;
+    if (this.stagingArea) {
+      const selected = new Set(keys);
+      keys = this.buildState().staged.filter(c => selected.has(changeKey(c))).map(stagedKey);
+    }
     this.changelists.setIncludedExactly(keys);
     await this.reveal('commit');
     this.conn?.post('focusMessage');
@@ -215,26 +216,28 @@ export class CommitView implements vscode.WebviewViewProvider {
     }
     for (const c of [...changes, ...unversioned, ...ignored]) this.changeByKey.set(changeKey(c), c);
     const nonConflict = changes.filter(c => c.status !== 'U');
+    const staging = this.stagingArea;
+    const staged = staging ? nonConflict.filter(isStaged) : [];
+    for (const c of staged) this.changeByKey.set(stagedKey(c), c);
     this.changelists.autoInclude = vscode.workspace.getConfiguration('ideagittool.commit').get<boolean>('includeActiveChangelist', false);
     // Changelists keep their files in staging mode too (IntelliJ keeps them when the mode is switched back).
-    const changelists: CommitViewState['changelists'] = this.changelists.sync(nonConflict, unversioned);
+    const changelists: CommitViewState['changelists'] = this.changelists.sync(nonConflict, unversioned, staging ? new Set(staged.map(stagedKey)) : undefined);
     const chunkSelections = this.chunkSelections(nonConflict);
     const mixed: string[] = [];
     // A file whose changes are split between changelists gets one extra row per changelist, with its own inclusion key.
-    for (const l of changelists) {
-      for (const c of [...l.changes]) {
-        const k = changeKey(c);
-        const sel = chunkSelections[`${k}\u0000${l.id}`];
-        if (!sel) continue;
-        const inclusionKey = `${k}\u0000${l.id}`;
-        mixed.push(inclusionKey);
-        this.changeByKey.set(inclusionKey, c);
-        l.changes.push({ ...c, inclusionKey });
-      }
+    for (const [inclusionKey, selection] of Object.entries(chunkSelections)) {
+      const separator = inclusionKey.lastIndexOf('\0');
+      const c = this.changeByKey.get(inclusionKey.slice(0, separator));
+      const list = changelists.find(l => l.id === inclusionKey.slice(separator + 1));
+      if (!c || !list || !selection.selected.some(rows => rows.length)) continue;
+      mixed.push(inclusionKey);
+      this.changeByKey.set(inclusionKey, c);
+      list.changes.push({ ...c, inclusionKey });
     }
     const stashes: StashInfo[] = repos.flatMap(r => r.stashes.map(s => ({ ...s, root: r.root, repoName: r.name })));
-    const staging = this.stagingArea;
     this.lastState = {
+      fixup: this.fixup,
+      commitAllWhenEmpty: staging && vscode.workspace.getConfiguration('ideagittool.commit').get('allWhenEmpty', false),
       repos: repos.map(r => this.repoInfo(r)),
       changelists,
       unversioned,
@@ -243,10 +246,11 @@ export class CommitView implements vscode.WebviewViewProvider {
       mixed: mixed.length ? mixed : undefined,
       included: this.changelists.getIncluded(),
       chunkSelections,
-      staged: staging ? nonConflict.filter(isStaged).map(stagedInfo) : [],
+      staged: staged.map(stagedInfo),
       settings: this.settings,
       options: this.options,
       shelves: this.shelf.list(),
+      shelfError: this.shelf.error?.message,
       stashes,
       messageHistory: this.ctx.extension.workspaceState.get<string[]>(HISTORY_KEY, []),
       loading: false,
@@ -345,7 +349,11 @@ export class CommitView implements vscode.WebviewViewProvider {
       showDiff: (p: { keys: string[] }) => this.showDiff(p.keys),
       previewDiff: (p: { key: string }) => this.previewDiff(p.key),
       openSource: (p: { keys: string[] }) => this.openSource(p.keys),
-      commit: (p: { message: string; amend: boolean; amendHash?: string; amendRoot?: string; staging?: boolean; push: boolean; keys: string[] }) => this.commit(p),
+      cancelFixup: () => {
+        this.fixup = undefined;
+        this.schedulePush();
+      },
+      commit: (p: CommitRequest) => this.commit(p),
       amendMessage: async (p: { root?: string; hash?: string }) => {
         const repo = p.root ? this.ctx.repos.get(p.root) : this.ctx.repos.repositories[0];
         return repo ? lastCommitMessage(repo, p.hash ?? 'HEAD') : '';
@@ -364,10 +372,19 @@ export class CommitView implements vscode.WebviewViewProvider {
           });
       },
       configureCommitChecks: () => configureCommitChecks(),
+      configureSigning: async () => {
+        const repo = await this.ctx.repos.pick();
+        if (repo) await configureSigning(repo);
+      },
 
       // Chunks (IntelliJ "Select Changes to Commit" and the staging area)
       chunkDialog: (p: { key: string }) => this.chunkDialog(p.key),
       setChunkSelection: (p: { key: string; listId: string; selection: ChunkSelection | undefined }) => this.changelists.setChunkSelection(p.key, p.listId, p.selection),
+      setCommitAll: async (enabled: boolean) => {
+        await vscode.workspace.getConfiguration('ideagittool.commit').update('allWhenEmpty', enabled, vscode.ConfigurationTarget.Workspace);
+        this.schedulePush();
+      },
+      stageAll: ({ tracked }: { tracked: boolean }) => this.stageAll(tracked),
       stageFiles: (p: { keys: string[] }) => this.stageFiles(p.keys),
       unstageFiles: (p: { keys: string[] }) => this.unstageFiles(p.keys),
       stageChunk: (p: { key: string; id: string }) => this.stageChunk(p.key, p.id),
@@ -458,6 +475,22 @@ export class CommitView implements vscode.WebviewViewProvider {
         const repo = this.ctx.repos.get(p.root);
         return repo ? stashFiles(repo, p.hash) : [];
       },
+      shelfLocation: async () => {
+        const picked = await vscode.window.showOpenDialog({ canSelectFolders: true, canSelectFiles: false, canSelectMany: false, title: translate('Change Shelf Location…') });
+        if (picked?.length) await this.shelf.relocate(picked[0], folder => this.ctx.extension.workspaceState.update('ideagittool.shelfStorage', folder));
+      },
+      stashPreview: async (f: StashFile) => {
+        const repo = this.ctx.repos.get(f.root);
+        if (!repo || !repo.stashes.some(s => f.right === s.hash || f.right === s.hash + '^3')) return '';
+        const paths = f.oldPath ? [f.oldPath, f.path] : [f.path];
+        const revisions = this.settings.stashCompareParent ? [f.left || REV_EMPTY, f.right] : [f.right];
+        if (!f.left || (!this.settings.stashCompareParent && !fs.existsSync(repo.absPath(f.path)))) {
+          const blob = await repo.show(f.right, f.path);
+          return blob.includes(0) ? translate('Binary file') : blob.toString('utf8').slice(0, 200000);
+        }
+        const patch = await repo.execText(['--literal-pathspecs', 'diff', '--no-ext-diff', '--no-color', ...revisions, '--', ...paths], { quiet: true });
+        return patch.slice(0, 200000);
+      },
       stashDiff: (p: { file: StashFile; withLocal?: 'after' | 'before' }) => this.stashDiff(p.file, p.withLocal),
       stashApply: (p: { root: string; ref: string; pop: boolean; index?: boolean }) => this.stashApply(p.root, p.ref, p.pop, !!p.index),
       stashDrop: (p: { root: string; ref: string; message: string }) => this.stashDrop(p.root, p.ref, p.message),
@@ -467,33 +500,34 @@ export class CommitView implements vscode.WebviewViewProvider {
     });
   }
 
-  async showDiff(keys: string[]) {
-    const changes = this.changes(keys);
-    if (!changes.length) return;
-    if (changes.length > 1) {
-      await vscode.commands.executeCommand(
-        'vscode.changes',
-        translate('Local Changes'),
-        changes.map(c => {
-          const left = c.status === 'A' || c.status === '?' ? undefined : toGitUri(c.root, c.oldPath ?? c.path, c.status === 'U' ? ':2' : 'HEAD');
-          const right = c.status === 'D' ? undefined : vscode.Uri.file(path.join(c.root, c.path));
-          return [vscode.Uri.file(path.join(c.root, c.path)), left, right];
-        }),
-      );
-      return;
+  private diffSide(key: string) {
+    const c = this.changeByKey.get(key);
+    if (!c || c.status === '!') return;
+    const head = this.ctx.repos.get(c.root)?.info.empty ? REV_EMPTY : 'HEAD';
+    if (key === stagedKey(c)) return { change: stagedInfo(c), left: head, right: REV_INDEX };
+    if (this.stagingArea && c.status !== 'U') {
+      const status = c.status === '?' ? '?' : c.workTree === 'D' ? 'D' : 'M';
+      const change: Change = { ...c, oldPath: undefined, status };
+      return { change, left: REV_INDEX, right: 'WORKTREE' };
     }
-    const c = changes[0];
-    const repo = this.ctx.repos.get(c.root);
-    const left = repo?.info.empty ? REV_EMPTY : 'HEAD';
-    await openChangeDiff(c, left, 'WORKTREE');
+    return { change: c, left: c.status === 'U' ? ':2' : head, right: 'WORKTREE' };
   }
 
-  /** Show Diff Preview: shows the selected file in the preview editor and keeps the keyboard focus in the changes tree. */
+  async showDiff(keys: string[]) {
+    const sides = keys.map(k => this.diffSide(k)).filter(s => !!s);
+    if (!sides.length) return;
+    const { change, left, right } = sides[0];
+    if (sides.length === 1) {
+      await openChangeDiff(change, left, right);
+      return;
+    }
+    const byChange = new Map<Change, typeof sides[number]>(sides.map(s => [s.change, s]));
+    await openMultiDiff(translate('Local Changes'), sides.map(s => s.change), c => byChange.get(c)!.left, c => byChange.get(c)!.right);
+  }
+
   async previewDiff(key: string) {
-    const c = this.changes([key])[0];
-    if (!c || c.status === '!') return;
-    const left = this.ctx.repos.get(c.root)?.info.empty ? REV_EMPTY : 'HEAD';
-    await openChangeDiff(c, left, 'WORKTREE', { preview: true, preserveFocus: true });
+    const side = this.diffSide(key);
+    if (side) await openChangeDiff(side.change, side.left, side.right, { preview: true, preserveFocus: true });
   }
 
   async openSource(keys: string[]) {
@@ -503,13 +537,44 @@ export class CommitView implements vscode.WebviewViewProvider {
     }
   }
 
-  async commit(p: { message: string; amend: boolean; amendHash?: string; amendRoot?: string; staging?: boolean; push: boolean; keys: string[] }): Promise<{ ok: boolean; error?: string }> {
-    const message = p.message.replace(/\s+$/, '');
-    const staging = !!p.staging && this.stagingArea;
+  private async checkAmend(repo: Repository, expectedHead?: string, hash?: string) {
+    const head = await verifyAmendHead(repo, expectedHead);
+    const target = hash && hash !== head ? await verifyAmendTarget(repo, hash) : head;
+    if (target !== head) await ensureUnprotected(repo, [target]);
+    return { head, target };
+  }
+
+  async commit(p: CommitRequest): Promise<{ ok: boolean; error?: string }> {
+    const target = this.fixup;
+    if (target?.hash !== p.fixupHash || (target && (p.push || p.amend))) {
+      return { ok: false, error: translate('Branch changed. Refresh and retry.') };
+    }
+    const body = p.message.trimEnd();
+    const prefix = target?.squash ? 'squash! ' : 'fixup! ';
+    const message = target ? prefix + target.hash + (target.squash && body ? '\n\n' + body : '') : body;
+    if (!!p.staging !== this.stagingArea) return { ok: false, error: translate('Branch changed. Refresh and retry.') };
+    const staging = !!p.staging && !p.commitAll;
+    if (p.commitAll) {
+      if (!p.staging || p.amend || p.chunks?.length || target) return { ok: false, error: translate('The staging area changed. Review the files again.') };
+      await Promise.all(this.ctx.repos.repositories.map(r => r.refresh()));
+      const state = this.buildState();
+      const current = new Set(state.changelists.flatMap(list => list.files));
+      const changed = current.size !== p.keys.length || new Set(p.keys).size !== current.size || p.keys.some(key => !current.has(key));
+      if (!state.commitAllWhenEmpty || state.staged.length || changed || state.conflicts.length) {
+        return { ok: false, error: translate('The staging area changed. Review the files again.') };
+      }
+    }
+    if (staging) {
+      await Promise.all(this.ctx.repos.repositories.map(repo => repo.refresh()));
+      const available = new Set(this.buildState().staged.map(stagedKey));
+      if (p.chunks?.length || p.keys.some(k => !available.has(k))) {
+        return { ok: false, error: translate('Stage the selected changes before committing.') };
+      }
+    }
     // Rows of split files (`file key \0 list id`) commit the chunk selection of that changelist. A checked
     // file row next to its split rows means the whole file.
     const keys: string[] = [];
-    const picks: ChunkPick[] = [];
+    const picks: ChunkPick[] = [...(p.chunks ?? [])];
     for (const k of p.keys) {
       const sel = this.lastState?.chunkSelections?.[k];
       const fileKey = k.slice(0, k.lastIndexOf('\0'));
@@ -524,9 +589,39 @@ export class CommitView implements vscode.WebviewViewProvider {
       } else keys.push(k);
     }
     const included = this.changes([...new Set(keys)]);
+    const groups = this.byRepo(included);
+    if (p.amend) {
+      if (included.length !== new Set(keys).size || groups.length !== new Set(included.map(c => c.root)).size) {
+        return { ok: false, error: translate('Branch changed. Refresh and retry.') };
+      }
+      if (!groups.length) {
+        const repo = p.amendRoot ? this.ctx.repos.get(p.amendRoot) : this.ctx.repos.repositories[0];
+        if (!repo) return { ok: false, error: translate('The repository is not available any more') };
+        groups.push([repo, []]);
+      }
+      if ((p.amendRoot || p.amendHash) && (groups.length !== 1 || (p.amendRoot && groups[0][0].root !== p.amendRoot))) {
+        return { ok: false, error: translate('Select changes only from the target repository') };
+      }
+    }
+    for (const [repo] of groups) {
+      const error = await pendingPickProblem(this.ctx, repo);
+      if (error) return { ok: false, error };
+    }
+    if (target && (included.some(c => c.root !== target.root) || included.length !== new Set(keys).size)) {
+      return { ok: false, error: translate('Select changes only from the target repository') };
+    }
     if (!message.trim() && !included.length && !p.amend) return { ok: false, error: translate('Select files to commit and specify commit message') };
     if (!included.length && !p.amend) return { ok: false, error: translate('Select files to commit') };
     if (!message.trim()) return { ok: false, error: translate('Specify commit message') };
+    // Commit checks can save files. Resolve and protect the entire batch before opening any write path.
+    const amendments = new Map<Repository, { head: string; target: string }>();
+    if (p.amend) {
+      for (const [repo] of groups) {
+        const expected = p.expectedHeads ? p.expectedHeads[repo.root] : p.expectedHead ?? repo.info.headHash;
+        if (!expected) return { ok: false, error: translate('Branch changed. Refresh and retry.') };
+        amendments.set(repo, await this.checkAmend(repo, expected, p.amendHash));
+      }
+    }
     const conflicted = included.filter(c => c.status === 'U');
     if (conflicted.length) {
       const resolve = translate('Resolve…');
@@ -544,39 +639,55 @@ export class CommitView implements vscode.WebviewViewProvider {
     }
     const o = this.options;
     const cfg = vscode.workspace.getConfiguration('ideagittool.commit');
-    const opts = {
+    const commitOptions = {
       amend: p.amend,
       author: o.author || undefined,
       signOff: o.signOff,
-      extraMoveCommit: o.extraMoveCommit,
+      extraMoveCommit: !target && o.extraMoveCommit,
       gpgSign: cfg.get<boolean>('gpgSign', false),
       runHooks: !cfg.get<boolean>('skipHooks', false),
     };
-    const partial = picks.length > 0 || staging;
-    // Every check and every validation below happens before the first write to any repository.
-    if (!(await runCommitChecks(included, p.push, partial))) return { ok: false };
-    // F6: an older commit is amended in the repository the selection belongs to, never in all of them.
-    const amendRepo = p.amend && p.amendHash ? (p.amendRoot ? this.ctx.repos.get(p.amendRoot) : this.ctx.repos.get(included[0]?.root)) : undefined;
-    const groups = this.byRepo(p.amend && amendRepo ? included.filter(c => c.root === amendRepo.root) : included);
-    if (!groups.length && p.amend) {
-      const repo = amendRepo ?? this.ctx.repos.repositories[0];
-      if (repo) groups.push([repo, []]);
+    const affected = groups.map(([repo]) => repo);
+    if (picks.length && affected.some(repo => repo.detectOperation() !== 'none')) throw staleChunks();
+    const warning = affected.filter(repo => repo.info.detached || repo.detectOperation() === 'rebase');
+    if (warning.length && cfg.get<boolean>('warnDetached', true)) {
+      const proceed = translate('Commit Anyway');
+      const response = await vscode.window.showWarningMessage(translate('Committing in detached HEAD or during rebase'), {
+        modal: true, detail: warning.map(r => r.name).join(', '),
+      }, proceed);
+      if (response !== proceed) return { ok: false };
     }
-    const older = p.amend && p.amendHash ? p.amendHash : undefined;
-    // Validate every target before writing anything: a bad target must not leave a fixup commit behind.
-    for (const [repo] of groups) if (older && repo.info.headHash !== older) await verifyAmendTarget(repo, older);
+    const partial = picks.length > 0 || staging;
+    if (target && groups.length !== 1) return { ok: false, error: translate('Select files to commit') };
+    if (!(await runCommitChecks(included, p.push, partial))) return { ok: false };
+    // Hooks and user decisions may have changed HEAD or protection since the initial check.
+    if (amendments.size > 1) {
+      for (const [repo, plan] of amendments) await this.checkAmend(repo, plan.head, plan.target);
+    }
     const committed: Repository[] = [];
     // Chunk selections of every touched file before the commit: the other changelists' selections are re-based
     // on the new HEAD afterwards (chunk ids are local coordinates and survive the commit of other chunks).
     const splitBefore = new Map<string, { version: string; blocks: CommitChunk[] }>();
     try {
-      await withProgress(
+      const interrupted = await withProgress(
         translate('Committing…'),
         async () => {
           for (const [repo, list] of groups) {
-            await repo.batch(async () => {
-              if (older && repo.info.headHash !== older) await amendSpecificCommit(repo, older, list, message, opts, await this.partialFiles(repo, list, picks));
-              else if (staging) await commitIndex(repo, list, message, opts);
+            const signingKey = vscode.workspace.getConfiguration('ideagittool.commit', vscode.Uri.file(repo.root)).get<string>('signingKey', '');
+            const plan = amendments.get(repo);
+            const opts = { ...commitOptions, signingKey, expectedHead: plan?.head };
+            const outcome = await repo.batch(async () => {
+              if (target) {
+                const head = (await repo.execText(['rev-parse', 'HEAD'], { quiet: true })).trim();
+                const branch = (await repo.execText(['branch', '--show-current'], { quiet: true })).trim();
+                if (target !== this.fixup || target.head !== head || target.branch !== branch || repo.detectOperation() !== 'none') {
+                  throw new Error(translate('Branch changed. Refresh and retry.'));
+                }
+                await ensureUnprotected(repo, [target.hash]);
+              }
+              if (plan && plan.target !== plan.head) {
+                return amendSpecificCommit(repo, plan.target, list, message, { ...opts, staging }, await this.partialFiles(repo, list, picks));
+              } else if (staging) await commitIndex(repo, list, message, opts);
               else {
                 for (const c of list) {
                   if (this.changelists.chunkSelections(changeKey(c)).size) {
@@ -587,14 +698,30 @@ export class CommitView implements vscode.WebviewViewProvider {
                 await commitChanges(repo, list, message, opts, await this.partialFiles(repo, list, picks));
               }
             });
+            if (outcome && outcome.kind !== 'success') return { repo, outcome };
             committed.push(repo);
           }
         },
         { location: 'window' },
       );
+      if (interrupted) {
+        await reportAutosquash(this.ctx, interrupted.repo, interrupted.outcome);
+        return { ok: false };
+      }
     } catch (e) {
       showError(e, translate('Commit failed'));
       return { ok: false };
+    }
+    if (target) {
+      this.fixup = undefined;
+      this.schedulePush();
+      const repo = committed[0];
+      const outcome = await withProgress(translate('Rebasing…'), () => repo.batch(() => autosquashSelected(repo, target.hash)), { location: 'window' });
+      if (!(await reportAutosquash(this.ctx, repo, outcome))) return { ok: false };
+      await this.rebaseChunkSelections(committed, splitBefore);
+      await runAfterCommitChecks(included);
+      void notifySuccess(translate('Rebase successful'), target.subject);
+      return { ok: true };
     }
     await this.rebaseChunkSelections(committed, splitBefore);
     await this.rememberMessage(message);
@@ -654,6 +781,7 @@ export class CommitView implements vscode.WebviewViewProvider {
   private async partialFiles(repo: Repository, list: Change[], picks: ChunkPick[]): Promise<PartialFile[]> {
     const out: PartialFile[] = [];
     for (const pick of picks) {
+      if (!pick.key.startsWith(repo.root + '\0')) continue;
       const c = list.find(x => changeKey(x) === pick.key && x.root === repo.root);
       if (!c) throw staleChunks();
       const v = await readVersions(repo, c);
@@ -754,6 +882,16 @@ export class CommitView implements vscode.WebviewViewProvider {
     };
   }
 
+  async stageAll(tracked: boolean) {
+    const state = this.buildState();
+    const keys = state.changelists.flatMap(l => l.changes)
+      .filter(c => !c.inclusionKey && (!isStaged(c) || (c.workTree && c.workTree !== '.')))
+      .map(changeKey);
+    if (!tracked) keys.push(...state.unversioned.map(changeKey));
+    if (keys.length) await this.stageFiles(keys);
+    this.changelists.setIncluded(state.staged.map(stagedKey), true);
+  }
+
   /** Staging area: Stage (work tree → index) of whole files. */
   async stageFiles(keys: string[]) {
     const staged: Change[] = [];
@@ -764,6 +902,7 @@ export class CommitView implements vscode.WebviewViewProvider {
         staged.push(...list);
       });
     }
+    if (this.stagingArea) this.changelists.setIncluded(staged.map(stagedKey), true);
     return staged;
   }
 
@@ -778,52 +917,35 @@ export class CommitView implements vscode.WebviewViewProvider {
         else await repo.exec(['--literal-pathspecs', 'reset', '-q', 'HEAD', '--pathspec-from-file=-', '--pathspec-file-nul'], { input: paths.join('\0') + '\0' });
       });
     }
+    this.changelists.setIncluded(changes.map(stagedKey), false);
   }
 
   /** Staging area: Stage one chunk (work tree → index) or Unstage one (index → HEAD). Writes the index only. */
-  async stageChunk(key: string, id: string, stage = true) {
-    const { c, v } = await this.versions(key);
-    const repo = this.ctx.repos.get(c.root)!;
-    const text = applyChunk(v, stage, id);
-    await repo.batch(() => saveIndex(repo, c, v.version, text));
+  async stageChunk(key: string, id: string) {
+    await this.writeChunk(key, id, false);
   }
 
   async unstageChunk(key: string, id: string) {
-    await this.stageChunk(key, id, false);
+    await this.writeChunk(key, id, true);
   }
 
-  /**
-   * "Compare HEAD, Staged and Local Versions": HEAD ↔ staged (editable, saved into the index) next to
-   * staged ↔ local. VS Code has no three-way diff editor, so the two comparisons open side by side.
-   */
+  private async writeChunk(key: string, id: string, staged: boolean) {
+    const { c, v } = await this.versions(key);
+    const repo = this.ctx.repos.get(c.root)!;
+    const text = applyChunk(v, staged, id);
+    await repo.batch(() => saveIndex(repo, c, v.version, text));
+  }
+
   async compareVersions(key: string) {
     const { c, v } = await this.versions(key);
     const repo = this.ctx.repos.get(c.root)!;
-    const name = path.posix.basename(c.path);
-    const head = toGitUri(c.root, c.path, 'HEAD');
-    const staged = indexUri(c.root, c.path);
-    const local = vscode.Uri.file(path.join(c.root, c.path));
-    this.indexVersions.set(staged.toString(), { repo, c, version: v.version });
-    await vscode.commands.executeCommand('vscode.diff', head, staged, translate('{0} (HEAD ↔ Staged)', name), { viewColumn: vscode.ViewColumn.Two });
-    await vscode.commands.executeCommand('vscode.diff', staged, local, translate('{0} (Staged ↔ Local)', name), { viewColumn: vscode.ViewColumn.Three });
-  }
-
-  /** Editable index documents opened by compareVersions, by URI: saving writes the text back into the index. */
-  private readonly indexVersions = new Map<string, { repo: Repository; c: Change; version: string }>();
-
-  /** Text of the staged version for the index document provider. */
-  async readIndexDocument(uri: vscode.Uri): Promise<string> {
-    const q = JSON.parse(uri.query) as { root: string; path: string };
-    const repo = this.ctx.repos.get(q.root) ?? (await this.ctx.repos.open(q.root));
-    return repo ? (await repo.show(REV_INDEX, q.path)).toString('utf8') : '';
-  }
-
-  /** Save of an index document: the staged version becomes the edited text (the work tree is untouched). */
-  async writeIndexDocument(uri: vscode.Uri, content: Uint8Array) {
-    const entry = this.indexVersions.get(uri.toString());
-    if (!entry) throw new Error(translate('The staged version changed. Reopen the comparison and try again.'));
-    const { repo, c, version } = entry;
-    await repo.batch(() => saveIndex(repo, c, version, Buffer.from(content).toString('utf8')));
+    await showDialog('commit.threeVersions', { path: c.path, head: v.head, index: v.index, local: v.local }, {
+      title: translate('Compare HEAD, Staged and Local Versions'),
+      validate: async ({ text }: { text: string }) => {
+        if (text !== v.index) await repo.batch(() => saveIndex(repo, c, v.version, text));
+        return true;
+      },
+    });
   }
 
   private async rememberMessage(message: string) {
@@ -870,20 +992,78 @@ export class CommitView implements vscode.WebviewViewProvider {
     for (const [repo, list] of this.byRepo(this.changes(keys))) addToGitignore(repo, list.map(c => c.path));
   }
 
-  async moveToChangelist(keys: string[], listId?: string) {
-    if (!listId) {
-      const items: (vscode.QuickPickItem & { id?: string })[] = this.changelists.all().map(l => ({
-        label: changelistDisplayName(l.name, l.id),
-        description: l.id === this.changelists.active.id ? translate('active') : undefined,
-        id: l.id,
-      }));
-      items.push({ label: `$(add) ${translate('New Changelist…')}` });
-      const pick = await vscode.window.showQuickPick(items, { title: translate('Move to Another Changelist'), placeHolder: translate('Choose changelist') });
-      if (!pick) return;
-      listId = pick.id ?? (await this.newChangelist());
-      if (!listId) return;
+  async editLineChange(uri: vscode.Uri, line: number) {
+    const repo = this.ctx.repos.getForFile(uri.fsPath);
+    if (!repo) return;
+    const document = vscode.workspace.textDocuments.find(d => d.uri.fsPath === uri.fsPath);
+    const commit = translate('Commit This Change');
+    const amend = translate('Amend');
+    const move = translate('Move to Another Changelist');
+    const choose = () => vscode.window.showQuickPick([commit, amend, move], { title: repo.relPath(uri.fsPath) });
+    let action: string | undefined;
+    let expectedHead: string | undefined;
+    if (document?.isDirty && !this.stagingArea) {
+      if (this.fixup || repo.detectOperation() !== 'none') throw new Error(translate('Another operation is in progress'));
+      action = await choose();
+      if (!action) return;
+      if (action === amend) expectedHead = (await this.checkAmend(repo, repo.info.headHash)).head;
     }
-    this.changelists.move(keys, listId);
+    if (document?.isDirty && !(await document.save())) return;
+    await repo.refresh();
+    this.buildState();
+    const key = changeKey({ root: repo.root, path: repo.relPath(uri.fsPath) });
+    const state = await this.chunkEditor(key);
+    const i = state.chunks.findIndex(c => {
+      const count = c.rows.filter(r => r.after !== undefined).length;
+      const start = Math.min(c.localStart, (document?.lineCount ?? Infinity) - 1);
+      return line >= start && line < start + Math.max(1, count);
+    });
+    if (i < 0) return void vscode.window.showInformationMessage(translate('No change at this line'));
+    if (state.staging) return this.stageChunk(key, state.chunks[i].id);
+    if (this.fixup || repo.detectOperation() !== 'none') throw new Error(translate('Another operation is in progress'));
+    expectedHead ??= repo.info.headHash;
+    action ??= await choose();
+    if (!action) return;
+    const rows = state.chunks[i].rows.map((_, n) => n);
+    if (action === move) {
+      const id = await this.pickList();
+      if (!id) return;
+      if ((await this.versions(key)).v.version !== state.version) throw staleChunks();
+      const owner = this.changelists.listOf(key);
+      for (const list of this.changelists.all()) {
+        const selected = state.chunks.map((block, j) => {
+          if (j === i) return id === list.id ? rows : [];
+          if (state.owners[j]) return state.owners[j] === list.id ? state.selected[j] : [];
+          return owner === list.id ? block.rows.map((_, n) => n) : [];
+        });
+        this.changelists.setChunkSelection(key, list.id, { version: state.version, selected });
+      }
+      this.changelists.setIncluded([key], false);
+      return;
+    }
+    const message = await vscode.window.showInputBox({ title: action, value: action === amend ? await lastCommitMessage(repo) : '', prompt: translate('Commit Message') });
+    if (!message?.trim()) return;
+    if (repo.detectOperation() !== 'none') throw staleChunks();
+    const selected = state.chunks.map((_, j) => i === j ? rows : []);
+    const result = await this.commit({ message, amend: action === amend, expectedHead, push: false, keys: [key], chunks: [{ key, version: state.version, selected }] });
+    if (result.error) void vscode.window.showErrorMessage(result.error);
+  }
+
+  private async pickList() {
+    const items: (vscode.QuickPickItem & { id?: string })[] = this.changelists.all().map(l => ({
+      label: changelistDisplayName(l.name, l.id),
+      description: l.id === this.changelists.active.id ? translate('active') : undefined,
+      id: l.id,
+    }));
+    items.push({ label: `$(add) ${translate('New Changelist…')}` });
+    const pick = await vscode.window.showQuickPick(items, { title: translate('Move to Another Changelist'), placeHolder: translate('Choose changelist') });
+    if (!pick) return;
+    return pick.id ?? this.newChangelist();
+  }
+
+  async moveToChangelist(keys: string[], listId?: string) {
+    const id = listId ?? await this.pickList();
+    if (id) this.changelists.move(keys, id);
   }
 
   async newChangelist(keys?: string[]): Promise<string | undefined> {
@@ -936,12 +1116,13 @@ export class CommitView implements vscode.WebviewViewProvider {
 
   async shelveDialog(keys: string[]) {
     const st = this.lastState ?? this.buildState();
-    const files = [...st.changelists.flatMap(l => l.changes), ...st.unversioned];
+    const files = [...st.changelists.flatMap(l => l.changes.filter(c => !c.inclusionKey)), ...st.unversioned];
     if (!files.length) {
       void vscode.window.showInformationMessage(translate('No changes to shelve'));
       return;
     }
-    const selected = keys.length ? keys : st.included;
+    const available = new Set(files.map(changeKey));
+    const selected = this.changes(keys.length ? keys : st.included).map(changeKey).filter(k => available.has(k));
     const active = st.changelists.find(l => l.isDefault);
     const res = await showDialog<{ keys: string[]; name: string; keep?: boolean }>(
       'commit.shelve',
@@ -955,8 +1136,7 @@ export class CommitView implements vscode.WebviewViewProvider {
 
   async shelveSilently(keys: string[]) {
     const st = this.lastState ?? this.buildState();
-    let changes = this.changes(keys);
-    if (!changes.length) changes = this.changes(st.included);
+    const changes = this.changes(keys.length ? keys : st.included);
     if (!changes.length) return;
     const list = st.changelists.find(l => l.changes.some(c => changes.includes(c)));
     // The stored name: the shelf keeps it, and unshelving finds the changelist by it.
@@ -964,6 +1144,8 @@ export class CommitView implements vscode.WebviewViewProvider {
   }
 
   private async doShelve(changes: Change[], name: string, rollback = true) {
+    changes = [...new Set(changes)].filter(c => !['!', 'U'].includes(c.status));
+    if (!changes.length) return void vscode.window.showInformationMessage(translate('No changes to shelve'));
     await withProgress(
       translate('Shelving changes…'),
       async () => {
@@ -1074,7 +1256,7 @@ export class CommitView implements vscode.WebviewViewProvider {
     const right = f.status === 'D' ? toGitUri(f.root, f.path, REV_EMPTY) : toGitUri(f.root, f.path, f.right);
     const left = !f.left || f.status === 'A' ? toGitUri(f.root, f.path, REV_EMPTY) : toGitUri(f.root, f.oldPath ?? f.path, f.left);
     const local = vscode.Uri.file(path.join(f.root, f.path));
-    if (withLocal === 'after') await vscode.commands.executeCommand('vscode.diff', right, local, translate('{0} (Stash ↔ Local)', name));
+    if (withLocal === 'after' || (!withLocal && !this.settings.stashCompareParent)) await vscode.commands.executeCommand('vscode.diff', right, fs.existsSync(local.fsPath) ? local : toGitUri(f.root, f.path, REV_EMPTY), translate('{0} (Stash ↔ Local)', name));
     else if (withLocal === 'before') await vscode.commands.executeCommand('vscode.diff', left, local, translate('{0} (Before stash ↔ Local)', name));
     else await vscode.commands.executeCommand('vscode.diff', left, right, translate('{0} ({1} ↔ stash)', name, shortHash(f.left.replace(/\^\d$/, ''))), { preview: true });
   }
@@ -1082,8 +1264,12 @@ export class CommitView implements vscode.WebviewViewProvider {
   async stashApply(root: string, ref: string, pop: boolean, index: boolean) {
     const repo = this.ctx.repos.get(root);
     if (!repo) return;
+    const stash = repo.stashes.find(s => s.ref === ref);
+    const files = stash && this.ctx.captureHistory ? await stashFiles(repo, stash.hash) : [];
+    const recorded = this.ctx.captureHistory?.(files.map(c => repo.absPath(c.path)));
     const args = ['stash', pop ? 'pop' : 'apply', ...(index ? ['--index'] : []), ref];
     const r = await withProgress(translate('Unstashing…'), () => repo.batch(() => repo.exec(args, { allowFailure: true })), { location: 'window' });
+    recorded?.();
     if (r.exitCode !== 0) {
       if (/conflict/i.test(r.stdout + r.stderr)) {
         // UnstashConflictResolver: the Conflicts dialog right away, a notification only when conflicts are left.

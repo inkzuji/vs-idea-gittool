@@ -1,6 +1,10 @@
+import { translate } from '../../shared/l10n';
+import { commandScope } from '../../shared/logCommand';
+export { parseLogCommand } from '../../shared/logCommand';
 // Log filters (VcsLogFilterCollection) and their translation to `git log` arguments.
 
 export interface LogFilters {
+  command?: string;
   /** Branch / ref filter. Empty = all branches (IntelliJ's "Branch: All"). Items are ref names or revision ranges. */
   branches: string[];
   /** Author patterns; "me" is resolved by the caller. */
@@ -22,7 +26,7 @@ export interface LogFilters {
 }
 
 export interface LogOptions {
-  sort: 'topo' | 'date';
+  sort: 'topo' | 'date' | 'linearize';
   firstParent: boolean;
   noMerges?: boolean;
   /** Graph Options > Collapse Linear Branches. */
@@ -37,12 +41,12 @@ export const HASH_RE = /^[0-9a-fA-F]{7,40}$/;
 
 /** True when the filter hides commits, so graph edges can not be drawn reliably (IntelliJ draws them dashed). */
 export function isStructureBroken(f: LogFilters): boolean {
-  return !!(f.text || f.users.length || f.since || f.until);
+  return !!(f.command || f.text || f.users.length || f.since || f.until);
 }
 
 export function logArgs(f: LogFilters, o: LogOptions): string[] {
   const args: string[] = [];
-  args.push(o.sort === 'topo' ? '--topo-order' : '--date-order');
+  args.push(o.sort === 'date' ? '--date-order' : '--topo-order');
   if (o.firstParent) args.push('--first-parent');
   if (o.noMerges) args.push('--no-merges');
   for (const u of f.users) args.push(`--author=${u}`);
@@ -59,6 +63,15 @@ export function logArgs(f: LogFilters, o: LogOptions): string[] {
     // Parent rewriting keeps the graph connected for path-limited history.
     if (!f.follow) args.push('--parents');
     if (f.follow && f.paths.length === 1) args.push('--follow');
+  }
+  if (f.command) {
+    const { revisions, paths, fixedBranches, fixedPaths } = commandScope(f.command);
+    if ((fixedBranches && f.branches.length) || (fixedPaths && f.paths.length)) {
+      throw new Error(translate('This filter is fixed by the Git log command.'));
+    }
+    const options = f.branches.length ? revisions.filter(arg => arg !== '--all') : revisions;
+    args.push(...options, ...f.branches, '--', ...paths, ...f.paths);
+    return args;
   }
   if (f.branches.length) args.push(...f.branches);
   else args.push('--branches', '--remotes', '--tags', 'HEAD');
@@ -108,6 +121,7 @@ function isAbsolute(p: string) {
 
 /** Short description used in the tab title ("Log: master"). */
 export function filtersTitle(f: LogFilters): string {
+  if (f.command) return f.command;
   if (f.lines) return `${f.lines.path.slice(f.lines.path.lastIndexOf('/') + 1)}:${f.lines.start}-${f.lines.end}`;
   if (f.follow && f.paths.length === 1) return f.paths[0].slice(f.paths[0].lastIndexOf('/') + 1);
   if (f.branches.length) return f.branches.join(', ');

@@ -10,12 +10,12 @@ import { openChangeDiff } from '../../host/gitContent';
 import { withProgress } from '../../host/ui';
 import { CancelledError, showError } from '../../host/webviewHost';
 import { Change } from '../../shared/types';
+import { ensureUnprotected, publishedToProtectedBranch } from './protection';
 import { commitChanges } from './changes';
 import { abortLabel, capitalize, currentName, operationName, putLocalHistoryLabel, repoFor, reportOutcome, RootArg, withSmartOperation } from './common';
 import {
   commitMessages,
   dropCommits,
-  fixupInto,
   interactiveRebase,
   isAncestor,
   nonInteractiveEnv,
@@ -81,6 +81,7 @@ async function ensureInCurrentBranch(repo: Repository, hashes: string[], action:
 export async function rewordCommand(ctx: Ctx, arg: CommitArg) {
   const repo = await repoFor(ctx, arg);
   const hash = await full(repo, arg.hash);
+  await ensureUnprotected(repo, [hash]);
   await ensureInCurrentBranch(repo, [hash], translate('edit commit message'));
   const [c] = await commitMessages(repo, [hash]);
   const res = await showDialog<{ message: string }>(
@@ -98,22 +99,10 @@ export async function fixupCommand(ctx: Ctx, arg: CommitArg & { squash?: boolean
   const repo = await repoFor(ctx, arg);
   const hash = await full(repo, arg.hash);
   await ensureInCurrentBranch(repo, [hash], arg.squash ? translate('squash') : translate('fixup'));
-  const staged = await repo.exec(['diff', '--cached', '--quiet'], { allowFailure: true, quiet: true });
-  if (staged.exitCode === 0) {
-    // IntelliJ opens the commit dialog with "fixup! subject"; here the staged area is used. Offer to stage tracked changes.
-    const a = await vscode.window.showWarningMessage(
-      arg.squash
-        ? translate('Squash Into: there are no staged changes. Stage all tracked changes and create the squash! commit?')
-        : translate('Fixup: there are no staged changes. Stage all tracked changes and create the fixup! commit?'),
-      { modal: true },
-      translate('Stage All and Continue'),
-    );
-    if (!a) return;
-    await repo.exec(['add', '-u']);
-  }
-  const old = repo.info.headHash;
-  const outcome = await withProgress(translate('Rebasing…'), () => repo.batch(() => fixupInto(repo, hash, !!arg.squash)), { location: 'window' });
-  if (await reportOutcome(repo, outcome, { operation: 'rebase', failedTitle: translate('Rebase failed') })) await notifyWithUndo(repo, arg.squash ? translate('Commits Squashed') : translate('Rebase successful'), old);
+  if (!ctx.commitView || !repo.info.branch || !repo.info.headHash) throw new CancelledError();
+  await ensureUnprotected(repo, [hash]);
+  const subject = (await repo.execText(['log', '-1', '--format=%s', hash], { quiet: true })).trim();
+  await ctx.commitView.startFixup({ root: repo.root, head: repo.info.headHash, branch: repo.info.branch, hash, subject, squash: !!arg.squash });
 }
 
 export async function dropCommand(ctx: Ctx, arg: CommitsArg) {
@@ -249,13 +238,92 @@ export async function resetCommand(ctx: Ctx, arg?: RootArg & { hash?: string }) 
 
 // ------------------------------------------------------------------ cherry-pick / revert
 
+interface PickGroup {
+  addSource: boolean;
+  hashes: string[];
+}
+
+interface PendingPicks {
+  head: string;
+  picking: string;
+  remaining: PickGroup[];
+}
+
+function picksKey(repo: Repository) {
+  return `ideagittool.cherryPick.remaining:${repo.root}`;
+}
+
+// Git owns the interrupted group, including any further picks in its sequencer. Only save later groups.
+async function rememberPicks(ctx: Ctx, repo: Repository, remaining: PickGroup[]) {
+  let pending: PendingPicks | undefined;
+  if (remaining.length && repo.detectOperation() === 'cherry-pick') {
+    const head = await revParse(repo, 'HEAD');
+    const picking = await revParse(repo, 'CHERRY_PICK_HEAD');
+    if (head && picking) pending = { head, picking, remaining };
+  }
+  await ctx.extension.workspaceState.update(picksKey(repo), pending);
+}
+
+async function runPickGroups(ctx: Ctx, repo: Repository, groups: PickGroup[]): Promise<OperationOutcome> {
+  while (groups.length) {
+    const group = groups[0];
+    const result = await runConflictAware(repo, ['cherry-pick', '--allow-empty', ...(group.addSource ? ['-x'] : []), ...group.hashes]);
+    if (result.kind !== 'success') {
+      await rememberPicks(ctx, repo, groups.slice(1));
+      return result;
+    }
+    // Smart retry must not replay groups that have already succeeded.
+    groups.shift();
+  }
+  return { kind: 'success', output: '' };
+}
+
+/** A normal commit would consume CHERRY_PICK_HEAD without starting the remaining groups. */
+async function pendingPickGroups(ctx: Ctx, repo: Repository) {
+  if (repo.detectOperation() !== 'cherry-pick') return;
+  const pending = ctx.extension.workspaceState.get<PendingPicks>(picksKey(repo));
+  if (!pending) return;
+  if (pending.head === await revParse(repo, 'HEAD') && pending.picking === await revParse(repo, 'CHERRY_PICK_HEAD')) return pending;
+  // Do not attach the old queue to an unrelated operation started outside the extension.
+  await rememberPicks(ctx, repo, []);
+}
+
+export async function pendingPickProblem(ctx: Ctx, repo: Repository) {
+  if (await pendingPickGroups(ctx, repo)) {
+    return translate('More commits are waiting in {0}. Use Continue Cherry-Pick to finish the selection before pushing.', repo.name);
+  }
+}
+
+async function resumeOperation(ctx: Ctx, repo: Repository, args: string[]): Promise<OperationOutcome> {
+  if (args[0] !== 'cherry-pick') return runConflictAware(repo, args);
+  const pending = await pendingPickGroups(ctx, repo);
+  const result = await runConflictAware(repo, args);
+  if (!pending) return result;
+  if (result.kind !== 'success') {
+    await rememberPicks(ctx, repo, pending.remaining);
+    return result;
+  }
+  await rememberPicks(ctx, repo, []);
+  return runPickGroups(ctx, repo, [...pending.remaining]);
+}
+
 export async function cherryPickCommand(ctx: Ctx, arg: CommitsArg) {
   const repo = await repoFor(ctx, arg);
   const hashes = await sortOldestFirst(repo, await Promise.all(arg.hashes.map(h => full(repo, h))));
-  const outcome = await withSmartOperation(repo, 'cherry-pick', async force => {
+  const suffix = vscode.workspace.getConfiguration('ideagittool', vscode.Uri.file(repo.root)).get<boolean>('cherryPick.addSource', true);
+  const groups: PickGroup[] = [];
+  for (const hash of hashes) {
+    const addSource = suffix && await publishedToProtectedBranch(repo, hash);
+    const last = groups.at(-1);
+    if (last?.addSource === addSource) last.hashes.push(hash);
+    else groups.push({ addSource, hashes: [hash] });
+  }
+  if (repo.detectOperation() !== 'none') throw new Error(translate('Another operation is in progress'));
+  await rememberPicks(ctx, repo, []);
+  const outcome = await withSmartOperation(repo, 'cherry-pick', force => repo.batch(async () => {
     if (force) await repo.exec(['stash', 'push', '--include-untracked', '-m', 'Uncommitted changes before cherry-pick']);
-    return runConflictAware(repo, ['cherry-pick', '--allow-empty', ...hashes]);
-  }, { destination: hashes.map(h => h.slice(0, 8)).join(', ') });
+    return runPickGroups(ctx, repo, groups);
+  }), { destination: hashes.map(h => h.slice(0, 8)).join(', ') });
   if (!outcome) return;
   const msgs = await commitMessages(repo, hashes).catch(() => []);
   const desc = msgs.map(m => `${m.hash.slice(0, 8)} ${m.subject}`).join(', ');
@@ -285,6 +353,53 @@ export async function revertCommand(ctx: Ctx, arg: CommitsArg) {
 
 // ------------------------------------------------------------------ ongoing operations
 
+function autosquashKey(repo: Repository) {
+  return `ideagittool.autosquash.stash:${repo.root}`;
+}
+
+/** Record the stash before opening the resolver, which may immediately continue or abort the rebase. */
+export async function reportAutosquash(ctx: Ctx, repo: Repository, outcome: OperationOutcome) {
+  if (outcome.kind === 'conflicts' && outcome.savedChangesKept) {
+    const hash = outcome.stashHash;
+    if (hash) await ctx.extension.workspaceState.update(autosquashKey(repo), hash);
+    const view = translate('View saved changes…');
+    const message = hash
+      ? translate('Local changes are in stash {0}. After rebasing or aborting, restore with git stash apply --index {0}.', hash)
+      : translate('Local changes were not restored: Before {0} your uncommitted changes were saved to stash.', operationName('rebase'));
+    void vscode.window.showWarningMessage(message, view).then(choice => {
+      if (choice === view) return vscode.commands.executeCommand('ideagittool.showStashes', { root: repo.root });
+    });
+  }
+  return reportOutcome(repo, outcome, { operation: 'rebase', failedTitle: translate('Rebase failed') });
+}
+
+/** The stash's first parent must be the pre-rebase tip, even after several conflict stops. */
+async function autosquashStash(ctx: Ctx, repo: Repository) {
+  const hash = ctx.extension.workspaceState.get<string>(autosquashKey(repo));
+  if (!hash) return;
+  const original = path.join(repo.gitDir, 'rebase-merge', 'orig-head');
+  if (fs.existsSync(original) && fs.readFileSync(original, 'utf8').trim() === await revParse(repo, hash + '^1')) return hash;
+}
+
+async function offerAutosquashRestore(ctx: Ctx, repo: Repository, hash: string) {
+  await ctx.extension.workspaceState.update(autosquashKey(repo), undefined);
+  const head = await revParse(repo, 'HEAD');
+  const restore = translate('Restore with Index');
+  const view = translate('View saved changes…');
+  const choice = await vscode.window.showWarningMessage(translate('Restore local changes from stash {0} in {1}? The stash will be kept.', hash.slice(0, 8), repo.name), restore, view);
+  if (choice === view) return vscode.commands.executeCommand('ideagittool.showStashes', { root: repo.root });
+  if (choice !== restore) return;
+  if (repo.detectOperation() !== 'none' || head !== await revParse(repo, 'HEAD')) throw new Error(translate('Branch changed. Refresh and retry.'));
+  // Apply by object id, never by a moving stash position. Leave the recovery copy intact.
+  const result = await repo.batch(() => runConflictAware(repo, ['stash', 'apply', '--index', hash]));
+  if (result.kind === 'success') void vscode.window.showInformationMessage(translate('Stash successfully applied'));
+  else {
+    if (result.kind === 'conflicts' && result.files.length) await reportOutcome(repo, result, { operation: 'unstash' });
+    const answer = await vscode.window.showWarningMessage(translate('Local changes were stashed but could not be restored automatically: {0}', result.output), view);
+    if (answer === view) await vscode.commands.executeCommand('ideagittool.showStashes', { root: repo.root });
+  }
+}
+
 export async function abortCommand(ctx: Ctx, arg?: RootArg) {
   const repo = await repoFor(ctx, arg);
   const op = repo.detectOperation();
@@ -307,8 +422,11 @@ export async function abortCommand(ctx: Ctx, arg?: RootArg) {
     abort,
   );
   if (a !== abort) return;
+  const stash = op === 'rebase' ? await autosquashStash(ctx, repo) : undefined;
   const args = op === 'bisect' ? ['bisect', 'reset'] : [op, '--abort'];
   const r = await repo.batch(() => repo.exec(args, { allowFailure: true }));
+  if (r.exitCode === 0 && stash) await offerAutosquashRestore(ctx, repo, stash);
+  if (r.exitCode === 0 && op === 'cherry-pick') await rememberPicks(ctx, repo, []);
   if (r.exitCode === 0) void vscode.window.showInformationMessage(op === 'rebase' ? translate('Abort rebase succeeded') : translate('{0} aborted', names[op]));
   else showError(r.stderr, op === 'rebase' ? translate('Abort rebase failed') : translate('Abort {0} failed', operationName(op)));
 }
@@ -326,21 +444,25 @@ export async function continueCommand(ctx: Ctx, arg?: RootArg) {
     if (a) void vscode.commands.executeCommand('ideagittool.resolveConflicts', { root: repo.root });
     return;
   }
+  const stash = op === 'rebase' ? await autosquashStash(ctx, repo) : undefined;
   const args = op === 'merge' ? ['commit', '--no-edit'] : op === 'am' ? ['am', '--continue'] : [op, '--continue'];
   let outcome = await withProgress(
     op === 'rebase' ? translate('Continue rebase…') : op === 'merge' ? translate('Committing merge…') : translate('Continuing {0}…', opName),
-    () => repo.batch(() => runConflictAware(repo, args)),
+    () => repo.batch(() => resumeOperation(ctx, repo, args)),
     { location: 'window' },
   );
   if (outcome.kind === 'error' && /unstaged changes|You must edit all merge conflicts|needs merge|Changes not staged/.test(outcome.output)) {
     const stageAndRetry = translate('Stage and Retry');
     const a = await vscode.window.showWarningMessage(translate('Continue {0} failed: There are unstaged changes in tracked files preventing {0} from continuing', opName), stageAndRetry);
     if (a !== stageAndRetry) return;
-    await repo.exec(['add', '-u']);
-    outcome = await repo.batch(() => runConflictAware(repo, args));
+    outcome = await repo.batch(async () => {
+      await repo.exec(['add', '-u']);
+      return resumeOperation(ctx, repo, args);
+    });
   }
   const done = repo.detectOperation() === 'none';
   if (outcome.kind === 'success' && done) {
+    if (stash) await offerAutosquashRestore(ctx, repo, stash);
     void vscode.window.showInformationMessage(op === 'rebase' ? translate('Rebase successful') : op === 'merge' ? translate('Merge committed') : translate('{0} successful', capitalize(opName)));
     return;
   }
@@ -351,9 +473,12 @@ export async function skipCommand(ctx: Ctx, arg?: RootArg) {
   const repo = await repoFor(ctx, arg);
   const op = repo.detectOperation();
   if (op !== 'rebase' && op !== 'cherry-pick' && op !== 'revert') throw new Error(translate('There is no rebase in progress'));
-  const outcome = await withProgress(translate('Skip commit during rebase…'), () => repo.batch(() => runConflictAware(repo, [op, '--skip'])), { location: 'window' });
-  if (outcome.kind === 'success' && repo.detectOperation() === 'none') void vscode.window.showInformationMessage(translate('{0} successful', capitalize(operationName(op))));
-  else if (outcome.kind !== 'success') await reportOutcome(repo, outcome, { operation: op });
+  const stash = op === 'rebase' ? await autosquashStash(ctx, repo) : undefined;
+  const outcome = await withProgress(op === 'rebase' ? translate('Skip commit during rebase…') : translate('Skip Commit'), () => repo.batch(() => resumeOperation(ctx, repo, [op, '--skip'])), { location: 'window' });
+  if (outcome.kind === 'success' && repo.detectOperation() === 'none') {
+    if (stash) await offerAutosquashRestore(ctx, repo, stash);
+    void vscode.window.showInformationMessage(translate('{0} successful', capitalize(operationName(op))));
+  } else if (outcome.kind !== 'success') await reportOutcome(repo, outcome, { operation: op });
 }
 
 // ------------------------------------------------------------------ merge / rebase dialogs
@@ -566,6 +691,26 @@ export async function createPatchCommand(ctx: Ctx, arg?: RootArg & { hashes?: st
   }
 }
 
+interface PatchMapping {
+  selected: number[];
+  directory: string;
+  strip: number;
+}
+
+/** Resolve a reviewed file selection identically for preview, validation and application. */
+export function mapPatch(files: string[], { selected, directory, strip }: PatchMapping) {
+  const base = directory.trim().replace(/\\/g, '/');
+  if (path.posix.isAbsolute(base) || path.win32.isAbsolute(base) || base.split('/').some(s => s === '..' || s.toLowerCase() === '.git') || !Number.isInteger(strip) || strip < 0) {
+    throw new Error(translate('Choose a directory inside the repository.'));
+  }
+  const chosen = new Set(selected);
+  const patch = files.filter((_, i) => chosen.has(i)).join('');
+  if (!patch) throw new Error(translate('The patch is empty'));
+  const args = ['apply', '-p' + strip];
+  if (base && base !== '.') args.push('--directory=' + base.replace(/\/+$/, ''));
+  return { patch, args };
+}
+
 export async function applyPatchCommand(ctx: Ctx, arg?: RootArg & { clipboard?: boolean; file?: string }) {
   const repo = await repoFor(ctx, arg);
   let input: string;
@@ -576,8 +721,26 @@ export async function applyPatchCommand(ctx: Ctx, arg?: RootArg & { clipboard?: 
     input = fs.readFileSync(file, 'utf8');
   }
   if (!input.trim()) throw new Error(translate('The patch is empty'));
-  const check = await repo.exec(['apply', '--check', '-'], { input, allowFailure: true });
-  const args = check.exitCode === 0 ? ['apply', '-'] : ['apply', '--3way', '-'];
+  const sections = input.split(/^(?=diff --git )/m);
+  const files = sections.length === 1 ? sections : sections.filter(s => s.startsWith('diff --git '));
+  const mapping = await showDialog<PatchMapping>('ops.applyPatch', { files, root: repo.root }, {
+    title: translate('Apply Patch'),
+    handlers: {
+      preview: async (selection: PatchMapping) => {
+        const { patch, args } = mapPatch(files, selection);
+        return repo.execText([...args, '--numstat', '-'], { input: patch, quiet: true });
+      },
+    },
+    validate: async (selection: PatchMapping) => {
+      const { patch, args } = mapPatch(files, selection);
+      await repo.exec([...args, '--numstat', '-'], { input: patch, quiet: true });
+    },
+  });
+  if (!mapping) return;
+  const mapped = mapPatch(files, mapping);
+  input = mapped.patch;
+  const check = await repo.exec([...mapped.args, '--check', '-'], { input, allowFailure: true });
+  const args = [...mapped.args, ...(check.exitCode ? ['--3way'] : []), '-'];
   const r = await repo.batch(() => repo.exec(args, { input, allowFailure: true }));
   if (r.exitCode === 0) void vscode.window.showInformationMessage(translate('Patch applied'));
   else if (/conflict/i.test(r.stderr)) {

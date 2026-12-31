@@ -11,6 +11,7 @@
     ]
   },
   "commands": [
+    { "command": "ideagittool.editLineChange", "title": "Edit Change at Line…", "category": "IdeaGitTool" },
     {
       "command": "ideagittool.commit",
       "title": "Commit\u2026",
@@ -131,6 +132,9 @@
     }
   ],
   "menus": {
+    "editor/lineNumber/context": [
+      { "command": "ideagittool.editLineChange", "when": "ideagittool.hasRepository && resourceScheme == file", "group": "9_ideagittool@1" }
+    ],
     "view/title": [
       {
         "command": "ideagittool.showLog",
@@ -267,6 +271,13 @@
   ],
   "configuration": {
     "properties": {
+      "ideagittool.commit.signingKey": {
+        "type": "string",
+        "default": "",
+        "description": "GPG fingerprint to sign commits. Leave empty to follow Git and the GPG sign setting.",
+        "scope": "resource",
+        "restricted": true
+      },
       "ideagittool.fileStatusColors": {
         "type": "boolean",
         "default": true,
@@ -276,6 +287,11 @@
         "type": "boolean",
         "default": false,
         "description": "Enable staging area. Keep existing changelists when switching modes."
+      },
+      "ideagittool.commit.allWhenEmpty": {
+        "type": "boolean",
+        "default": false,
+        "description": "In staging mode, allow committing all tracked changes when all repositories have empty staging areas and no files are checked. Off by default."
       },
       "ideagittool.commit.gpgSign": {
         "type": "boolean",

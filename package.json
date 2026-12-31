@@ -107,6 +107,13 @@
           "default": false,
           "markdownDescription": "%config.dialogs.openInNewWindow.markdownDescription%"
         },
+        "ideagittool.commit.signingKey": {
+          "type": "string",
+          "default": "",
+          "description": "%config.commit.signingKey.description%",
+          "scope": "resource",
+          "restricted": true
+        },
         "ideagittool.fileStatusColors": {
           "type": "boolean",
           "default": true,
@@ -116,6 +123,11 @@
           "type": "boolean",
           "default": false,
           "description": "%config.commit.stagingArea.description%"
+        },
+        "ideagittool.commit.allWhenEmpty": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.allWhenEmpty.description%"
         },
         "ideagittool.commit.gpgSign": {
           "type": "boolean",
@@ -213,6 +225,54 @@
           ],
           "default": 4,
           "description": "%config.merge.contextLines.description%"
+        },
+        "ideagittool.commit.warnDetached": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.commit.warnDetached.description%"
+        },
+        "ideagittool.cherryPick.addSource": {
+          "type": "boolean",
+          "default": true,
+          "description": "%config.cherryPick.addSource.description%"
+        },
+        "ideagittool.commit.checks.rearrange": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.checks.rearrange.description%",
+          "restricted": true
+        },
+        "ideagittool.commit.checks.cleanup": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.checks.cleanup.description%",
+          "restricted": true
+        },
+        "ideagittool.commit.checks.copyright": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.checks.copyright.description%",
+          "restricted": true
+        },
+        "ideagittool.commit.checks.dependencies": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.commit.checks.dependencies.description%"
+        },
+        "ideagittool.commit.checks.todoPattern": {
+          "type": "string",
+          "default": "\\bTODO\\b.*",
+          "description": "%config.commit.checks.todoPattern.description%"
+        },
+        "ideagittool.commit.checks.severity": {
+          "type": "string",
+          "default": "error",
+          "description": "%config.commit.checks.severity.description%",
+          "enum": [
+            "error",
+            "warning",
+            "information"
+          ]
         },
         "ideagittool.commit.checks.reformat": {
           "type": "boolean",
@@ -312,7 +372,7 @@
         },
         "ideagittool.annotate.ignoreWhitespace": {
           "type": "boolean",
-          "default": false,
+          "default": true,
           "description": "%config.annotate.ignoreWhitespace.description%"
         },
         "ideagittool.annotate.detectMovementsWithinFile": {
@@ -329,6 +389,24 @@
           "type": "boolean",
           "default": true,
           "description": "%config.inlineBlame.enabled.description%"
+        },
+        "ideagittool.github.syncProtectedBranches": {
+          "type": "boolean",
+          "default": false,
+          "description": "%config.github.syncProtectedBranches.description%",
+          "scope": "resource",
+          "restricted": true
+        },
+        "ideagittool.fetch.tags": {
+          "type": "string",
+          "default": "auto",
+          "description": "%config.fetch.tags.description%",
+          "enum": [
+            "auto",
+            "sync",
+            "always",
+            "never"
+          ]
         },
         "ideagittool.intellijShortcutsInEditor": {
           "type": "boolean",
@@ -366,7 +444,7 @@
             "stash",
             "shelve"
           ],
-          "default": "stash",
+          "default": "shelve",
           "enumDescriptions": [
             "%config.update.saveChangesPolicy.enumDescriptions.0%",
             "%config.update.saveChangesPolicy.enumDescriptions.1%"
@@ -474,6 +552,11 @@
         "title": "%command.showConsole.title%",
         "category": "IdeaGitTool",
         "icon": "$(terminal)"
+      },
+      {
+        "command": "ideagittool.editLineChange",
+        "title": "%command.editLineChange.title%",
+        "category": "IdeaGitTool"
       },
       {
         "command": "ideagittool.commit",
@@ -684,6 +767,11 @@
         "title": "%command.copyPath.reference.title%"
       },
       {
+        "command": "ideagittool.log.command",
+        "title": "%command.log.command.title%",
+        "category": "IdeaGitTool"
+      },
+      {
         "command": "ideagittool.showLog",
         "title": "%command.showLog.title%",
         "category": "IdeaGitTool",
@@ -768,6 +856,16 @@
       {
         "command": "ideagittool.toggleInlineBlame",
         "title": "%command.toggleInlineBlame.title%",
+        "category": "IdeaGitTool"
+      },
+      {
+        "command": "ideagittool.restoreDeletedBranch",
+        "title": "%command.restoreDeletedBranch.title%",
+        "category": "IdeaGitTool"
+      },
+      {
+        "command": "ideagittool.cleanupBranches",
+        "title": "%command.cleanupBranches.title%",
         "category": "IdeaGitTool"
       },
       {
@@ -1116,6 +1214,21 @@
         "category": "IdeaGitTool"
       },
       {
+        "command": "ideagittool.openExclude",
+        "title": "%command.openExclude.title%",
+        "category": "IdeaGitTool"
+      },
+      {
+        "command": "ideagittool.github.connect",
+        "title": "%command.github.connect.title%",
+        "category": "IdeaGitTool"
+      },
+      {
+        "command": "ideagittool.worktrees.review",
+        "title": "%command.worktrees.review.title%",
+        "category": "IdeaGitTool"
+      },
+      {
         "command": "ideagittool.diff.openSource",
         "title": "%command.diff.openSource.title%",
         "category": "IdeaGitTool",
@@ -1164,6 +1277,28 @@
       ]
     },
     "menus": {
+      "editor/lineNumber/context": [
+        {
+          "command": "ideagittool.editLineChange",
+          "when": "ideagittool.hasRepository && resourceScheme == file",
+          "group": "9_ideagittool@1"
+        },
+        {
+          "command": "ideagittool.annotate",
+          "when": "ideagittool.hasRepository && !ideagittool.annotated",
+          "group": "9_ideagittool"
+        },
+        {
+          "command": "ideagittool.annotateClose",
+          "when": "ideagittool.annotated",
+          "group": "9_ideagittool"
+        },
+        {
+          "command": "ideagittool.annotateOptions",
+          "when": "ideagittool.annotated",
+          "group": "9_ideagittool"
+        }
+      ],
       "view/title": [
         {
           "command": "ideagittool.showLog",
@@ -1575,6 +1710,10 @@
         {
           "command": "ideagittool.skipCommit",
           "when": "ideagittool.operation && ideagittool.operation != 'none'"
+        },
+        {
+          "command": "ideagittool.worktrees.review",
+          "when": "false"
         }
       ],
       "editor/title": [
@@ -1646,6 +1785,10 @@
           "when": "ideagittool.inOperation"
         },
         {
+          "command": "ideagittool.openExclude",
+          "group": "1_file@4"
+        },
+        {
           "command": "ideagittool.commit",
           "group": "1_file@1"
         },
@@ -1702,23 +1845,6 @@
           "when": "ideagittool.hasConflicts"
         }
       ],
-      "editor/lineNumber/context": [
-        {
-          "command": "ideagittool.annotate",
-          "when": "ideagittool.hasRepository && !ideagittool.annotated",
-          "group": "9_ideagittool"
-        },
-        {
-          "command": "ideagittool.annotateClose",
-          "when": "ideagittool.annotated",
-          "group": "9_ideagittool"
-        },
-        {
-          "command": "ideagittool.annotateOptions",
-          "when": "ideagittool.annotated",
-          "group": "9_ideagittool"
-        }
-      ],
       "view/item/context": [
         {
           "command": "ideagittool.worktrees.open",
@@ -1739,6 +1865,11 @@
           "command": "ideagittool.worktrees.delete",
           "when": "view == ideagittool.worktrees && viewItem =~ / linked /",
           "group": "2_delete@1"
+        },
+        {
+          "command": "ideagittool.worktrees.review",
+          "when": "view == ideagittool.worktrees && viewItem =~ /reviewable/",
+          "group": "1_open@2"
         }
       ]
     },

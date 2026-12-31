@@ -1,3 +1,4 @@
+import { githubSlug } from './github';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
 import * as vscode from 'vscode';
@@ -94,6 +95,7 @@ export class WorktreesView implements vscode.TreeDataProvider<Node>, vscode.Disp
     tip.supportThemeIcons = true;
     item.tooltip = tip;
     item.contextValue = ['worktree', wt.main ? 'main' : 'linked', wt.locked ? 'locked' : 'unlocked', current ? 'current' : ''].join(' ');
+    if (wt.branch && repo.remotes.some(r => githubSlug(r.fetchUrl))) item.contextValue += ' reviewable';
     item.command = { command: 'ideagittool.worktrees.open', title: translate('Open Worktree'), arguments: [{ root: repo.root, path: wt.path }] };
     if (wt.prunable) item.label = { label: path.basename(wt.path), highlights: [] };
     return item;

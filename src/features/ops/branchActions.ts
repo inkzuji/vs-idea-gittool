@@ -31,6 +31,7 @@ export function ongoingActions(op: BranchOperation): ActionItem[] {
       return [
         { label: translate('Abort Cherry-Pick'), icon: 'vcs/abort', action: 'ideagittool.abortOperation' },
         { label: translate('Continue Cherry-Pick'), icon: 'dvcs/resolveContinue', action: 'ideagittool.continueOperation' },
+        { label: translate('Skip Commit'), icon: 'dvcs/skipCommit', action: 'ideagittool.skipCommit' },
       ];
     case 'revert':
       return [{ label: translate('Abort Revert'), icon: 'vcs/abort', action: 'ideagittool.abortOperation' }];

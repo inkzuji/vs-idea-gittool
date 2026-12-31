@@ -80,3 +80,19 @@ test('add commits to a remote branch cherry-picks in memory', async () => {
   assert.equal(await addCommitsToRemoteBranch(repo, [hash], 'origin', 'release'), null);
   repo.dispose();
 });
+
+
+test('adding a root from an unrelated history preserves remote-only files', async t => {
+  const { dir, sh } = makeRepo();
+  const bare = mkdtempSync(join(tmpdir(), 'ideagittool-inmem-root-'));
+  execSync('git init -q --bare -b main', { cwd: bare });
+  sh(`git remote add origin "${bare}" && git push -q origin HEAD:refs/heads/main`);
+  const repo = await open(dir);
+  t.after(() => repo.dispose());
+  const other = sh('blob=$(printf other | git hash-object -w --stdin) && tree=$(printf "100644 blob %s\\tother.txt\\n" "$blob" | git mktree) && git commit-tree "$tree" -m other').trim();
+  const tip = await addCommitsToRemoteBranch(repo, [other], 'origin', 'main');
+  assert.ok(tip);
+  assert.equal(sh(`git show ${tip}:other.txt`), 'other');
+  assert.equal(sh(`git show ${tip}:d.txt`), 'd3\n');
+  assert.equal(sh(`git rev-parse ${tip}^`), sh('git rev-parse HEAD'));
+});

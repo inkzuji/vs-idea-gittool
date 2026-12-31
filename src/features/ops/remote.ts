@@ -7,15 +7,14 @@ import { Ctx } from '../../context';
 import { git } from '../../git/exec';
 import { Repository } from '../../git/repository';
 import { showDialog } from '../../host/dialog';
-import { openChangeDiff } from '../../host/gitContent';
 import { withProgress } from '../../host/ui';
 import { CancelledError, showError } from '../../host/webviewHost';
-import { Change } from '../../shared/types';
-import { commitChanges } from './changes';
-import { currentName, fetchPrune, remoteOf, repoFor, reportOutcome, reportRestore, RootArg, settings } from './common';
+import { pushChanges, PushChange, showPushChange } from './changes';
+import { activeRepo, currentName, fetchPrune, remoteOf, repoFor, reportOutcome, reportRestore, RootArg, settings } from './common';
+import { pendingPickProblem } from './history';
 import { forcePushProblem } from './protection';
-import { recordUpdate, updateInfoCommand, updateWithSavedChanges } from './update';
-import { countCommits, fetch, push, PushSpec, pushSuccessMessage, runConflictAware, UpdateMethod, updateSummary } from './engine';
+import { recordUpdate, updateWithSavedChanges } from './update';
+import { countCommits, fetch, FetchOptions, push, PushSpec, pushSuccessMessage, runConflictAware, UpdateMethod, updateSummary } from './engine';
 
 interface PushCommit {
   hash: string;
@@ -23,6 +22,7 @@ interface PushCommit {
   body: string;
   author: string;
   authorEmail: string;
+  otherAuthor: boolean;
   date: number;
 }
 
@@ -31,27 +31,46 @@ async function remoteTip(repo: Repository, remote: string, target: string) {
   return r.exitCode === 0 ? r.stdout.trim() : '';
 }
 
+/** The push dialog can retry a failed fetch after the remote was already created. */
+export async function addRemoteAndFetch(repo: Repository, name: string, url: string, opts: FetchOptions = {}) {
+  return repo.batch(async () => {
+    const existing = repo.remotes.find(r => r.name === name);
+    if (!existing || existing.fetchUrl !== url) {
+      await repo.exec(['remote', 'add', '--', name, url]);
+      await repo.loadRemotes();
+    }
+    return fetch(repo, name, opts);
+  });
+}
+
 /** Commits that `source` would push to remote/target. */
-export async function outgoingCommits(repo: Repository, source: string, remote: string, target: string) {
+export async function outgoingCommits(repo: Repository, source: string, remote: string, target: string, limit = 1000) {
   const tip = await remoteTip(repo, remote, target);
   const isNew = !tip;
-  const args = ['log', '--format=%H%x00%s%x00%B%x00%an%x00%ae%x00%at%x01', '-n', '1000', source];
+  const args = ['log', '--format=%H%x00%s%x00%B%x00%an%x00%ae%x00%at%x01', '-n', String(limit), source];
   if (!isNew) args.push(`^${tip}`);
   else if (repo.refs.some(r => r.type === 'remote' && r.remote === remote)) args.push('--not', `--remotes=${remote}`);
-  const r = await repo.exec(args, { allowFailure: true, quiet: true });
+  const r = await repo.exec(args, { quiet: true });
+  const [name, email] = await Promise.all([repo.getConfig('user.name'), repo.getConfig('user.email')]);
   const commits = r.stdout
     .split('\x01')
     .map(s => s.replace(/^\n/, ''))
     .filter(Boolean)
     .map(rec => {
       const [hash, subject, body, author, authorEmail, at] = rec.split('\0');
-      return { hash, subject, body: body.trim(), author, authorEmail, date: +at };
+      const otherAuthor = email ? email.toLowerCase() !== authorEmail.toLowerCase() : !!name && name !== author;
+      return { hash, subject, body: body.trim(), author, authorEmail, otherAuthor, date: +at };
     });
   return { commits, isNew, tip, forceProblem: forcePushProblem(repo, target) };
 }
 
 function defaultRemote(repo: Repository): string | undefined {
   return repo.remotes.find(r => r.name === 'origin')?.name ?? repo.remotes[0]?.name;
+}
+
+export function initialPushRoots(repos: { root: string; commits: unknown[] }[], current: string | undefined, sync: boolean) {
+  const active = repos.find(r => r.root === current) ?? repos[0];
+  return new Set(repos.filter(r => r === active || (sync && r.commits.length > 0)).map(r => r.root));
 }
 
 /**
@@ -65,11 +84,13 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
   if (arg?.root) repos = [await repoFor(ctx, arg)];
   else repos = ctx.repos.repositories.filter(r => r.info.branch || r.info.headHash);
   if (repos.length === 0) throw new Error(translate('No Git repository found in the workspace.'));
-  const previews = new Map<string, string>();
+  const previews = new Map<string, { tip: string; sourceTip: string }>();
   const previewKey = (root: string, remote: string, target: string) => JSON.stringify([root, remote, target]);
   const preview = async (repo: Repository, source: string, remote: string, target: string) => {
-    const { tip, ...out } = await outgoingCommits(repo, source, remote, target);
-    previews.set(previewKey(repo.root, remote, target), tip);
+    const ref = /^[a-f0-9]{40,64}$/.test(source) ? source : 'refs/heads/' + source;
+    const sourceTip = (await repo.execText(['rev-parse', '--verify', ref], { quiet: true })).trim();
+    const { tip, ...out } = await outgoingCommits(repo, sourceTip, remote, target);
+    previews.set(previewKey(repo.root, remote, target), { tip, sourceTip });
     return out;
   };
   const items: {
@@ -86,6 +107,7 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
     hasUpstream: boolean;
     checked: boolean;
     problem?: string;
+    needsRemote: boolean;
     forceProblem?: string;
   }[] = [];
   for (const repo of repos) {
@@ -100,8 +122,8 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
     for (const r of repo.refs.filter(x => x.type === 'remote')) (remoteBranches[r.remote!] ??= []).push(r.name.slice(r.remote!.length + 1));
     let problem: string | undefined;
     if (!repo.info.headHash) problem = translate('Empty repository');
-    else if (!remote) problem = translate('Define remote');
     else if (!branch && !arg?.upTo) problem = translate('Cannot push (detached HEAD)');
+    const needsRemote = !problem && !remote;
     const out = remote && !problem ? await preview(repo, source, remote, target) : { commits: [], isNew: false, forceProblem: undefined };
     items.push({
       root: repo.root,
@@ -116,15 +138,18 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
       forceProblem: out.forceProblem,
       isNew: out.isNew,
       hasUpstream: !!upstream,
-      checked: repos.length === 1 || repo.root === arg?.root || out.commits.length > 0 || repo === ctx.repos.getForFile(vscode.window.activeTextEditor?.document.uri.fsPath ?? ''),
+      checked: false,
       problem,
+      needsRemote,
     });
   }
-  if (repos.length > 1 && !items.some(i => i.checked)) items.forEach(i => (i.checked = true));
+  const current = repos.length === 1 ? repos[0] : activeRepo(ctx);
+  const selected = initialPushRoots(items, current?.root, settings().get<boolean>('branches.syncControl', true));
+  for (const item of items) item.checked = selected.has(item.root);
 
   const item = items[0];
   const confirmation = settings().get<string>('push.showDialogForCommitAndPush', 'always');
-  if (arg?.commitAndPush && arg.root && !arg.upTo && !arg.branch && !item.problem && item.hasUpstream && !item.isNew &&
+  if (arg?.commitAndPush && arg.root && !arg.upTo && !arg.branch && !item.problem && !item.needsRemote && item.hasUpstream && !item.isNew &&
       (confirmation === 'never' || (confirmation === 'protected' && !item.forceProblem))) {
     const spec = { remote: item.remote, source: item.sourceRef, target: item.target };
     if (await matchesCurrentUpstream(repos[0], spec)) {
@@ -144,20 +169,42 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
     {
       title,
       handlers: {
+        editTargets: () => vscode.window.showInputBox({ title: translate('Edit All Targets'), prompt: translate('Target branch'), ignoreFocusOut: true }),
+        defineRemote: async ({ root }: { root: string }) => {
+          const item = items.find(i => i.root === root);
+          const repo = ctx.repos.get(root);
+          if (!repo || !item?.needsRemote || item.remotes.length) throw new Error(translate('The push target has changed. Review the commits again.'));
+          const name = await vscode.window.showInputBox({ title: translate('Define remote'), value: 'origin', prompt: translate('Name:'), ignoreFocusOut: true });
+          if (!name?.trim()) return;
+          const url = await vscode.window.showInputBox({ title: translate('Define remote'), prompt: translate('URL:'), ignoreFocusOut: true });
+          if (!url?.trim()) return;
+          const fetched = await addRemoteAndFetch(repo, name.trim(), url.trim());
+          if (!fetched.ok) throw fetched.error ?? new Error(translate('Fetch failed'));
+          const remote = name.trim();
+          const result = await preview(repo, item.sourceRef, remote, item.target);
+          item.remote = remote;
+          item.remotes = [remote];
+          item.remoteBranches[remote] = repo.refs.filter(r => r.remote === remote).map(r => r.name.slice(remote.length + 1));
+          item.problem = undefined;
+          item.needsRemote = false;
+          Object.assign(item, result);
+          return item;
+        },
         commits: async (p: { root: string; remote: string; target: string }) => {
           const it = items.find(i => i.root === p.root)!;
           const repo = ctx.repos.get(p.root)!;
+          await repo.exec(['check-ref-format', '--branch', p.target], { quiet: true });
           return preview(repo, it.sourceRef, p.remote, p.target);
         },
-        commitChanges: async (p: { root: string; hashes: string[] }) => commitChanges(ctx.repos.get(p.root)!, p.hashes),
-        showDiff: async (p: { change: Change & { hash: string } }) => openChangeDiff(p.change, `${p.change.hash}^`, p.change.hash),
+        commitChanges: async (p: { root: string; hashes: string[] }) => pushChanges(ctx.repos.get(p.root)!, p.hashes),
+        showDiff: async (p: { change: PushChange }) => showPushChange(p.change),
       },
     },
   );
   if (!result) return;
   for (const r of result.repos) {
     const item = items.find(i => i.root === r.root);
-    if (!item || item.problem || !item.remotes.includes(r.remote) || !previews.has(previewKey(r.root, r.remote, r.target))) {
+    if (!item || item.problem || item.needsRemote || !item.remotes.includes(r.remote) || !previews.has(previewKey(r.root, r.remote, r.target))) {
       throw new Error(translate('The push target has changed. Review the commits again.'));
     }
     const problem = result.force && forcePushProblem(ctx.repos.get(r.root)!, r.target);
@@ -178,6 +225,11 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
   for (const r of result.repos) {
     const repo = ctx.repos.get(r.root)!;
     const it = items.find(i => i.root === r.root)!;
+    const snapshot = previews.get(previewKey(r.root, r.remote, r.target))!;
+    if (!arg?.upTo) {
+      const currentTip = await repo.execText(['rev-parse', '--verify', 'refs/heads/' + it.sourceRef], { quiet: true });
+      if (currentTip.trim() !== snapshot.sourceTip) throw new Error(translate('The push target has changed. Review the commits again.'));
+    }
     await doPush(
       ctx,
       repo,
@@ -186,7 +238,7 @@ export async function pushCommand(ctx: Ctx, arg?: RootArg & { upTo?: string; bra
         source: it.sourceRef,
         target: r.target,
         force: result.force,
-        expectedTip: previews.get(previewKey(r.root, r.remote, r.target)),
+        expectedTip: snapshot.tip,
         upTo: !!arg?.upTo,
         tags: result.tags === 'none' ? undefined : result.tags,
         noVerify: !result.runHooks,
@@ -207,8 +259,28 @@ export async function matchesCurrentUpstream(repo: Repository, spec: PushSpec): 
   return current.trim() === [ref, '*', spec.remote, `refs/heads/${spec.target}`].join('\0');
 }
 
+/** Record the fetched tip before a successful retry advances the remote-tracking ref. */
+async function updateAfterRejection(repo: Repository, method: UpdateMethod, expected?: { branch: string; upstream: string }) {
+  const update = await withProgress(translate('Updating…'), (progress, token) => updateWithSavedChanges(repo, method, { progress, token, expected }));
+  const { outcome, before, after, upstreamTip, commits } = update;
+  const status = outcome.kind === 'success' ? 'updated' : outcome.kind === 'skipped' ? 'skipped' : 'failed';
+  recordUpdate(repo, status, commits, before, after, outcome.kind === 'skipped' ? outcome.reason : outcome.output, { upstreamTip });
+  if (outcome.kind === 'skipped') {
+    if (expected) void vscode.window.showWarningMessage(translate('Push rejected. The current branch was not updated.'));
+    return !expected;
+  }
+  if (outcome.kind !== 'success') await reportOutcome(repo, outcome, { operation: 'update', failedTitle: translate('Push was rejected, and update failed with an error') });
+  await reportRestore(repo, update.saver, 'update', update.restore, update.savedChangesKept ?? false);
+  return status === 'updated' && !update.savedChangesKept && (!update.restore || update.restore.kind === 'success');
+}
+
 /** Pushes with progress, handles a rejected push with the "Push Rejected" dialog, then notifies. */
 export async function doPush(ctx: Ctx, repo: Repository, spec: PushSpec, isNew: boolean, retried = false): Promise<boolean> {
+  const pending = await pendingPickProblem(ctx, repo);
+  if (pending) {
+    void vscode.window.showWarningMessage(pending);
+    return false;
+  }
   const canUpdate = !spec.force && !retried && await matchesCurrentUpstream(repo, spec);
   const count = isNew ? 0 : await countCommits(repo, `refs/remotes/${spec.remote}/${spec.target}..${spec.source}`);
   const res = await withProgress(
@@ -230,28 +302,23 @@ export async function doPush(ctx: Ctx, repo: Repository, spec: PushSpec, isNew: 
     if (!method) {
       const merges = await repo.exec(['rev-list', '--count', '--merges', `refs/remotes/${spec.remote}/${spec.target}..${spec.source}`], { allowFailure: true, quiet: true });
       const hasMerges = +merges.stdout.trim() > 0;
-      const choice = await showDialog<{ button: string; remember: boolean }>('ops.pushRejected', { branch: repo.info.branch, hasMerges }, { title: translate('Push Rejected') });
+      const choice = await showDialog<{ button: string; remember: boolean; all: boolean }>('ops.pushRejected', { branch: repo.info.branch, hasMerges, multi: ctx.repos.repositories.length > 1 }, { title: translate('Push Rejected') });
       if (!choice || choice.button === 'cancel') {
         void vscode.window.showWarningMessage(translate('Push rejected: Push to {0} was rejected', `${spec.remote}/${spec.target}`));
         return false;
       }
       method = choice.button as UpdateMethod;
+      if (choice.all) {
+        for (const other of ctx.repos.repositories) {
+          if (other.root === repo.root) continue;
+          if (!(await updateAfterRejection(other, method))) return false;
+        }
+      }
       if (choice.remember) await settings().update('push.autoUpdateOnRejected', method, vscode.ConfigurationTarget.Global);
     }
     // Only the branch that was pushed, tracking the pushed upstream, is updated (updateRepository skips otherwise).
     const expected = { branch: repo.info.branch!, upstream: `${spec.remote}/${spec.target}` };
-    const up = await withProgress(translate('Updating…'), (progress, token) => updateWithSavedChanges(repo, method!, { progress, token, expected }));
-    if (up.outcome.kind === 'skipped') {
-      void vscode.window.showWarningMessage(translate('Push rejected. The current branch was not updated.'));
-      return false;
-    }
-    if (up.outcome.kind !== 'success') {
-      await reportOutcome(repo, up.outcome, { operation: 'update', failedTitle: translate('Push was rejected, and update failed with an error') });
-      await reportRestore(repo, up.saver, 'update', up.restore, up.savedChangesKept ?? false);
-      return false;
-    }
-    await reportRestore(repo, up.saver, 'update', up.restore, up.savedChangesKept ?? false);
-    if (up.savedChangesKept || (up.restore && up.restore.kind !== 'success') || !(await matchesCurrentUpstream(repo, spec))) return false;
+    if (!(await updateAfterRejection(repo, method, expected)) || !(await matchesCurrentUpstream(repo, spec))) return false;
     return doPush(ctx, repo, spec, isNew, true);
   }
   if (res.rejected) {
@@ -334,19 +401,20 @@ export async function pull(repo: Repository, remote: string, branch: string, opt
   const outcome = await withProgress(translate('Pulling {0}…', `${remote}/${branch}`), (progress, token) => repo.batch(() => runConflictAware(repo, args, { progress, token })), { cancellable: true });
   if (outcome.kind === 'success' && before) {
     const after = (await repo.execText(['rev-parse', 'HEAD'], { quiet: true })).trim();
-    const commits = await countCommits(repo, `${before}..${after}`);
-    if (commits > 0) recordUpdate(repo, 'updated', commits, before, after, translate('Pull {0}/{1}', remote, branch));
+    const upstreamTip = (await repo.execText(['rev-parse', '--verify', 'FETCH_HEAD^{commit}'], { quiet: true })).trim();
+    const commits = await countCommits(repo, `${before}..${upstreamTip}`);
+    recordUpdate(repo, 'updated', commits, before, after, translate('Pull {0}/{1}', remote, branch), { upstreamTip });
     if (commits === 0) {
       void vscode.window.showInformationMessage(translate('All files are up-to-date'));
       return;
     }
     const files = (await repo.execText(['diff', '--name-only', before, after], { quiet: true })).split('\n').filter(Boolean).length;
     if (settings().get('update.showInfo', true)) {
-      void updateInfoCommand();
+      void vscode.commands.executeCommand('ideagittool.updateInfo');
       return;
     }
     const a = await vscode.window.showInformationMessage(translate('Project updated: {0}', updateSummary(files, commits)), translate('View Commits'));
-    if (a) void vscode.commands.executeCommand('ideagittool.compareRefs', { root: repo.root, ref: after, with: before });
+    if (a) void vscode.commands.executeCommand('ideagittool.compareRefs', { root: repo.root, ref: upstreamTip, with: before });
     return;
   }
   if (outcome.kind !== 'success') recordUpdate(repo, 'failed', 0, before, repo.info.headHash, outcome.kind === 'error' ? outcome.error.message : translate('Update stopped with conflicts'));
@@ -365,17 +433,17 @@ export async function remotesCommand(ctx: Ctx, arg?: RootArg) {
     handlers: {
       addRemote: async (p: { root: string; name: string; url: string }) => {
         const repo = ctx.repos.get(p.root)!;
-        await repo.exec(['remote', 'add', p.name, p.url]);
-        await repo.refresh();
-        // IntelliJ fetches the new remote right away.
-        void withProgress(translate('Fetching {0}…', p.name), (progress, token) => fetch(repo, p.name, { progress, token }).then(() => repo.refresh()), { location: 'window' });
+        const fetched = await withProgress(translate('Fetching {0}…', p.name),
+          (progress, token) => addRemoteAndFetch(repo, p.name, p.url, { progress, token }), { location: 'window' });
+        if (!fetched.ok) showError(fetched.error ?? fetched.output, translate('Fetch failed'));
         return rows();
       },
       editRemote: async (p: { root: string; oldName: string; name: string; url: string }) => {
         const repo = ctx.repos.get(p.root)!;
-        if (p.oldName !== p.name) await repo.exec(['remote', 'rename', p.oldName, p.name]);
-        await repo.exec(['remote', 'set-url', p.name, p.url]);
-        await repo.refresh();
+        await repo.batch(async () => {
+          if (p.oldName !== p.name) await repo.exec(['remote', 'rename', p.oldName, p.name]);
+          await repo.exec(['remote', 'set-url', p.name, p.url]);
+        });
         return rows();
       },
       removeRemote: async (p: { root: string; name: string }) => {

@@ -1,5 +1,11 @@
 {
   "commands": [
+    { "command": "ideagittool.restoreDeletedBranch", "title": "Restore Deleted Branch…", "category": "IdeaGitTool" },
+    {
+      "command": "ideagittool.cleanupBranches",
+      "title": "Clean Up Branches…",
+      "category": "IdeaGitTool"
+    },
     {
       "command": "ideagittool.push",
       "title": "Push\u2026",
@@ -671,6 +677,24 @@
   "configuration": {
     "title": "IdeaGitTool",
     "properties": {
+      "ideagittool.github.syncProtectedBranches": {
+        "type": "boolean",
+        "default": false,
+        "description": "Refresh GitHub protected branch names on fetch and combine with local protection rules.",
+        "scope": "resource",
+        "restricted": true
+      },
+      "ideagittool.fetch.tags": {
+        "type": "string",
+        "default": "auto",
+        "description": "Tag policy for Fetch. Sync also prunes local tags absent from the remote.",
+        "enum": [
+          "auto",
+          "sync",
+          "always",
+          "never"
+        ]
+      },
       "ideagittool.intellijShortcuts": {
         "type": "boolean",
         "default": true,
@@ -712,12 +736,12 @@
           "stash",
           "shelve"
         ],
-        "default": "stash",
+        "default": "shelve",
         "enumDescriptions": [
           "Using Stash",
           "Using Shelve"
         ],
-        "description": "Clean working tree using: Stash / Shelve. Local changes are saved before Update Project, Smart Checkout and Smart Merge, and restored afterwards."
+        "description": "Update Project, Smart Checkout and Smart Merge use Shelve by default. With staged changes they use Stash to restore the index as well."
       },
       "ideagittool.protectedBranches": {
         "type": "string",

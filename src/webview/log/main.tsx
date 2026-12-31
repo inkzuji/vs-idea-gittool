@@ -123,7 +123,7 @@ function OperationBanner() {
                 <span class="link" onClick={() => send('command', { id: 'ideagittool.continueOperation', args: { root: r.root } })}>
                   {t('Continue')}
                 </span>
-                {op === 'rebase' && (
+                {(op === 'rebase' || op === 'cherry-pick') && (
                   <span class="link" onClick={() => send('command', { id: 'ideagittool.skipCommit', args: { root: r.root } })}>
                     {t('Skip')}
                   </span>

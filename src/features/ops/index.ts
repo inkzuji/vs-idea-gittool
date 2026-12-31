@@ -1,3 +1,6 @@
+import { openConfigDocument } from '../../host/configDocument';
+import { githubSession, initializeGithub, openReview, refreshGithubProtection } from './github';
+import { cleanupBranches, restoreDeletedBranch } from './branchDeletion';
 import * as vscode from 'vscode';
 import { Ctx } from '../../context';
 import * as b from './branches';
@@ -21,7 +24,23 @@ export function register(ctx: Ctx) {
   const c = ctx.command.bind(ctx);
 
   registerMainMenu(ctx, () => activeRepo(ctx));
+  initializeGithub(ctx.extension.workspaceState);
   registerAutoFetch(ctx);
+  c('ideagittool.github.connect', async () => {
+    if (!await githubSession(true)) return;
+    for (const repo of ctx.repos.repositories) await refreshGithubProtection(repo);
+  });
+  c('ideagittool.worktrees.review', (node: { repo: import('../../git/repository').Repository; wt: { branch?: string } }) => {
+    if (node?.wt?.branch) return openReview(node.repo, node.wt.branch);
+  });
+  c('ideagittool.openExclude', async (arg?: vscode.Uri) => {
+    const repo = await repoFor(ctx, arg);
+    const file = vscode.Uri.joinPath(vscode.Uri.file(repo.commonDir), 'info', 'exclude');
+    return openConfigDocument(file);
+  });
+
+  c('ideagittool.restoreDeletedBranch', () => restoreDeletedBranch(ctx));
+  c('ideagittool.cleanupBranches', async (arg?: { root?: string }) => cleanupBranches(ctx, await repoFor(ctx, arg)));
 
   // Remote operations
   c('ideagittool.push', (arg?: { root?: string; upTo?: string; branch?: string; commitAndPush?: boolean }) => r.pushCommand(ctx, normalize(arg)));

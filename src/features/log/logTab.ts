@@ -1,4 +1,6 @@
-import { ensureUnprotected } from '../ops/protection';
+import { doPush, outgoingCommits } from '../ops/remote';
+import { commitChecks } from '../ops/github';
+import { deletionGuard, ensureUnprotected } from '../ops/protection';
 import { runRefAction } from '../ops/branches';
 import { deleteBranches, type DeleteTarget } from '../ops/branchDeletion';
 import { logHash } from '../../shared/logIdentity';
@@ -80,7 +82,7 @@ export class LogTab implements vscode.Disposable {
     private readonly persistKey?: string,
   ) {
     this.repo = repo;
-    this.model = new LogModel(this.tabRepos());
+    this.model = new LogModel(this.tabRepos(), ctx.extension?.storageUri?.fsPath);
     allTabs.add(this);
     ctx.repos.onDidChangeRepository(
       e => {
@@ -165,6 +167,18 @@ export class LogTab implements vscode.Disposable {
       input: (p: { title: string; prompt?: string; value?: string }) => vscode.window.showInputBox({ title: p.title, prompt: p.prompt, value: p.value }),
       refreshRepo: () => Promise.all(this.model.repositories.map(r => r.refresh())),
       openUrl: (url: string) => vscode.env.openExternal(vscode.Uri.parse(url)),
+      checks: async (hashes: string[]) => {
+        const statuses: Record<string, string> = {};
+        for (const [repo, list] of this.groupByRepo(hashes)) {
+          try {
+            const results = await commitChecks(repo, list);
+            for (const hash of list) statuses[this.model.key(hash, repo.root)] = results.get(hash) ?? translate('Unavailable');
+          } catch {
+            for (const hash of list) statuses[this.model.key(hash, repo.root)] = translate('Unavailable');
+          }
+        }
+        return statuses;
+      },
       signatures: (hashes: string[]) => this.signatures(hashes),
       cherryPicked: (p: { branch: string }) => this.cherryPicked(p.branch),
       myBranches: () => this.myBranches(),
@@ -184,8 +198,11 @@ export class LogTab implements vscode.Disposable {
   }
 
   private allRefs(): Ref[] {
-    if (!this.multi) return this.repo.refs;
-    return this.model.repositories.flatMap(r => r.refs.map(ref => ({ ...ref, root: r.root })));
+    const repos = this.multi ? this.model.repositories : [this.repo];
+    return repos.flatMap(repo => {
+      const blocked = deletionGuard(repo);
+      return repo.refs.map(ref => ({ ...ref, root: this.multi ? repo.root : ref.root, deleteDisabled: blocked(ref) }));
+    });
   }
 
   private head() {
@@ -402,7 +419,7 @@ export class LogTab implements vscode.Disposable {
       if (!mixedRoots && repo.info.upstream && (await isAncestor(h, '@{upstream}'))) pushed = true;
       if ((this.model.rows[this.model.indexOf(key)]?.commit.parents.length ?? 0) > 1) hasMerges = true;
     }
-    const refs = hashes.length === 1 ? repo.refs.filter(r => r.hash === hashes[0]).map(r => ({ ...r, root: repo.root })) : [];
+    const refs = hashes.length === 1 ? repo.refs.filter(r => r.hash === hashes[0]).map(r => ({ ...r, root: repo.root, deleteDisabled: deletionGuard(repo)(r) })) : [];
     return {
       inHead,
       pushed,
@@ -577,8 +594,10 @@ export class LogTab implements vscode.Disposable {
         return run('ideagittool.interactiveRebase', { root, hash: ordered[0] });
       case 'pushUpTo':
         return run('ideagittool.push', { root, upTo: ordered[0] });
+      case 'pushSelected':
+        return this.addToRemoteBranch(repo, ordered, true);
       case 'addToRemote':
-        return this.addToRemoteBranch(repo, [...ordered].reverse());
+        return this.addToRemoteBranch(repo, ordered);
       case 'newBranch':
         return run('ideagittool.createBranch', { root, startPoint: ordered[0] });
       case 'newTag':
@@ -602,38 +621,38 @@ export class LogTab implements vscode.Disposable {
   }
 
   /** Add Commits to Remote Branch… (GitAddCommitToRemoteBranchAction): pick a remote branch, cherry-pick in memory, push. */
-  private async addToRemoteBranch(repo: Repository, oldestFirst: string[]) {
+  private async addToRemoteBranch(repo: Repository, hashes: string[], selected = false) {
     const remotes = repo.refs.filter(r => r.type === 'remote');
-    const picked = await vscode.window.showQuickPick(
+    const tracked = selected && remotes.find(r => r.name === repo.info.upstream);
+    const picked = tracked ? { ref: tracked } : await vscode.window.showQuickPick(
       remotes.map(r => ({ label: r.name, description: r.name === repo.info.upstream ? translate('tracked') : undefined, ref: r })),
-      { title: oldestFirst.length === 1 ? translate('Select Remote Branch for Commit') : translate('Select Remote Branch for Commits'), placeHolder: translate('Search remote branches'), matchOnDescription: true },
+      { title: hashes.length === 1 ? translate('Select Remote Branch for Commit') : translate('Select Remote Branch for Commits'), placeHolder: translate('Search remote branches'), matchOnDescription: true },
     );
     if (!picked) return;
     const remote = picked.ref.remote ?? picked.ref.name.split('/')[0];
     const branch = picked.ref.name.slice(remote.length + 1);
-    const n = oldestFirst.length;
+    const n = hashes.length;
     try {
       const tip = await vscode.window.withProgress(
         { location: vscode.ProgressLocation.Notification, title: n === 1 ? translate('Adding commit to {0}', branch) : translate('Adding commits to {0}', branch), cancellable: false },
-        p => addCommitsToRemoteBranch(repo, oldestFirst, remote, branch, text => p.report({ message: text })),
+        p => addCommitsToRemoteBranch(repo, hashes, remote, branch, text => p.report({ message: text })),
       );
       if (!tip) {
         void vscode.window.showInformationMessage(translate('Nothing to add: All selected commits are already present on {0}', picked.ref.name));
         return;
       }
+      const preview = await outgoingCommits(repo, tip, remote, branch, n + 1);
+      if (preview.isNew || !preview.commits.length || preview.commits.length > n) throw new Error(translate('The push target has changed. Review the commits again.'));
+      const count = preview.commits.length;
       const push = translate('Push');
       const ok = await vscode.window.showInformationMessage(
-        n === 1 ? translate('Push {0} commit to {1} : {2}?', n, remote, branch) : translate('Push {0} commits to {1} : {2}?', n, remote, branch),
-        { modal: true, detail: translate('{0} will become the new head of {1}.', tip.slice(0, 8), picked.ref.name) },
+        count === 1 ? translate('Push {0} commit to {1} : {2}?', count, remote, branch) : translate('Push {0} commits to {1} : {2}?', count, remote, branch),
+        { modal: true, detail: [translate('{0} will become the new head of {1}.', tip.slice(0, 8), picked.ref.name), ...preview.commits.map(c => `${c.hash.slice(0, 8)} ${c.subject}`)].join('\n') },
         push,
       );
       if (ok !== push) return;
-      await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: translate('Pushing to {0}/{1}…', remote, branch) }, () =>
-        repo.exec(['push', '--porcelain', remote, `${tip}:refs/heads/${branch}`]),
-      );
-      await repo.exec(['fetch', remote, `refs/heads/${branch}:refs/remotes/${remote}/${branch}`], { allowFailure: true });
-      await repo.refresh();
-      void vscode.window.showInformationMessage(n === 1 ? translate('Pushed {0} commit to {1}/{2}', n, remote, branch) : translate('Pushed {0} commits to {1}/{2}', n, remote, branch));
+      // An immutable source must never trigger a retry that updates the checked-out branch.
+      await doPush(this.ctx, repo, { remote, target: branch, source: tip, upTo: true }, false);
     } catch (e) {
       if (e instanceof MergeConflictError) void vscode.window.showErrorMessage(translate('Cherry-pick conflict: Failed to cherry-pick commits onto {0}:\n{1}', picked.ref.name, e.files.join('\n')));
       else void vscode.window.showErrorMessage(translate('Add to remote branch failed: {0}', e instanceof Error ? e.message : String(e)));

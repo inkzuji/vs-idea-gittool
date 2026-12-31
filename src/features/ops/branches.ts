@@ -60,7 +60,12 @@ export async function runRefAction(ctx: Ctx, repo: Repository, ref: Ref, action:
   const arg = { root: repo.root, name: ref.name, type: ref.type as RefKind };
   if (action === 'ideagittool.branch.delete' && (ref.type === 'local' || ref.type === 'remote')) {
     const type = ref.type;
-    return deleteBranches(ctx, (roots ?? [repo.root]).map(root => ({ root, name: ref.name, type })));
+    const targets = (roots ?? [repo.root]).map(root => {
+      const selected = root === repo.root ? ref : ctx.repos.get(root)?.refs.find(r => r.fullName === ref.fullName);
+      if (!selected) throw new Error(translate('Branch changed. Refresh and retry.'));
+      return { root, name: ref.name, type, hash: selected.hash };
+    });
+    return deleteBranches(ctx, targets);
   }
   if (action === OPEN_WORKTREE) return vscode.commands.executeCommand('ideagittool.worktrees.open', { root: repo.root, branch: ref.name });
   if (action === NEW_WORKTREE) return vscode.commands.executeCommand('ideagittool.worktrees.create', { root: repo.root, ref: ref.name });

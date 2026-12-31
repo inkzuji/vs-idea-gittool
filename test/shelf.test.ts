@@ -98,3 +98,57 @@ test('missing shelf sections block full and partial restore before any writes', 
   assert.deepEqual(shelf.list(), before);
   assert.equal(fs.readFileSync(path.join(dir, 'a.txt'), 'utf8'), 'a\n');
 });
+
+test('relocating preserves legacy untracked patch entries, and refuses unrelated destination data', async () => {
+  const { dir, repo } = makeRepo();
+  const folder = () => ({ fsPath: fs.mkdtempSync(path.join(os.tmpdir(), 'igt-shelf-')) });
+  const source = folder();
+  const target = folder();
+  const store = new Shelf(source as never);
+  fs.writeFileSync(path.join(dir, 'legacy.txt'), 'legacy');
+  await repo.refresh();
+  const item = await store.shelve(repo, repo.status.unversioned, 'legacy');
+  let saved = '';
+  await store.relocate(target as never, async path => { saved = path; });
+  assert.equal(saved, target.fsPath);
+  const reloaded = new Shelf(target as never);
+  assert.equal(reloaded.readPatch(item.id), new Shelf(source as never).readPatch(item.id));
+  await reloaded.unshelve(repo, item.id, undefined, true);
+  assert.equal(fs.readFileSync(path.join(dir, 'legacy.txt'), 'utf8'), 'legacy');
+  await assert.rejects(reloaded.relocate(source as never, async () => {}), /different shelf/);
+  repo.dispose();
+});
+
+for (const broken of ['not a directory', 'invalid JSON', 'invalid record', 'missing index']) {
+  test(`shelf activation isolates ${broken} and reconnects without overwriting either location`, async () => {
+    const storage = { fsPath: fs.mkdtempSync(path.join(os.tmpdir(), 'igt-inaccessible-')) };
+    const target = { fsPath: fs.mkdtempSync(path.join(os.tmpdir(), 'igt-recover-')) };
+    const dir = path.join(storage.fsPath, 'shelf');
+    if (broken !== 'not a directory') fs.mkdirSync(dir);
+    const original = broken === 'invalid record' ? '[{"id":"bad"}]' : 'unreadable';
+    const file = broken === 'not a directory' ? dir : path.join(dir, broken === 'missing index' ? 'orphan.patch' : 'shelf.json');
+    fs.writeFileSync(file, original);
+    const shelf = new Shelf(storage as never, true);
+    assert.match(shelf.error!.message, /Shelf unavailable/);
+    assert.deepEqual(shelf.list(), []);
+    assert.throws(() => shelf.importPatch('/r', 'unsafe', 'patch'), /Shelf unavailable/);
+    assert.throws(() => shelf.cleanDeleted(), /Shelf unavailable/);
+    const other = new Shelf(target as never);
+    other.importPatch('/r', 'kept', 'diff --git a/a b/a\nnew file mode 100644\n');
+    await assert.rejects(shelf.relocate(target as never, async () => { throw new Error('persist failed'); }), /persist failed/);
+    assert.ok(shelf.error);
+    await shelf.relocate(target as never, async () => {});
+    assert.equal(shelf.error, undefined);
+    assert.deepEqual(shelf.list(), other.list());
+    assert.equal(fs.readFileSync(file, 'utf8'), original);
+  });
+}
+
+test('an external index change blocks stale shelf writes', () => {
+  const storage = { fsPath: fs.mkdtempSync(path.join(os.tmpdir(), 'igt-changed-')) };
+  const first = new Shelf(storage as never);
+  const second = new Shelf(storage as never);
+  first.importPatch('/r', 'kept', 'diff --git a/a b/a\nnew file mode 100644\n');
+  assert.throws(() => second.cleanDeleted(), /index changed/);
+  assert.deepEqual(new Shelf(storage as never).list(), first.list());
+});

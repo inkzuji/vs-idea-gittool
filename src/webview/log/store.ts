@@ -1,3 +1,4 @@
+import { commandScope } from '../../shared/logCommand';
 import { logKey } from '../../shared/logIdentity';
 import { repositoryName } from '../../shared/repositoryLabel';
 import { useEffect, useState } from 'preact/hooks';
@@ -117,6 +118,7 @@ class LogStore {
   }
 
   resetRows(total: number, done: boolean, modelGen?: number) {
+    this.checks.clear();
     this.generation++;
     this.modelGen = modelGen;
     this.rows = new Map();
@@ -178,6 +180,10 @@ class LogStore {
     if (result && gen === this.filterRequest) await this.selectIndex(result.index, { hash: result.hash });
   }
 
+  get commandScope() {
+    return this.filters.command ? commandScope(this.filters.command) : undefined;
+  }
+
   private filterRequest = 0;
 
   async setFilters(filters: LogFiltersDto, options: LogOptionsDto = this.options) {
@@ -213,6 +219,22 @@ class LogStore {
     }
     if ('columns' in patch && this.settings.columns.signature) void this.loadSignatures([...this.rows.values()].map(r => r.k ?? r.h));
     this.emit();
+  }
+
+  readonly checks = new Map<string, string>();
+  private checksPending = new Set<string>();
+
+  async loadChecks(hashes: string[]) {
+    const missing = hashes.filter(h => !this.checks.has(h) && !this.checksPending.has(h));
+    if (!missing.length) return;
+    missing.forEach(h => this.checksPending.add(h));
+    try {
+      const results = await call<Record<string, string>>('checks', missing);
+      for (const [hash, status] of Object.entries(results)) this.checks.set(hash, status);
+    } finally {
+      missing.forEach(h => this.checksPending.delete(h));
+      this.emit();
+    }
   }
 
   private sigPending = new Set<string>();

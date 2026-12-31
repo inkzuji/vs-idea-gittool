@@ -1,3 +1,4 @@
+import type { FixupTarget } from './shared/commitProtocol';
 import * as vscode from 'vscode';
 import { RepositoryManager } from './git/manager';
 import { Handler } from './host/webviewHost';
@@ -6,6 +7,7 @@ import { Handler } from './host/webviewHost';
 export interface CommitViewBridge {
   /** Adds RPC handlers; they are registered on the current and every later webview connection. */
   addHandlers(handlers: Record<string, Handler>): void;
+  startFixup(target: FixupTarget): Promise<void>;
   post(name: string, data?: unknown): void;
   /** Reveals the tool window and selects a tab. */
   reveal(tab?: 'commit' | 'shelf' | 'stash' | 'branches'): Promise<void>;
@@ -19,4 +21,5 @@ export interface Ctx {
   command(id: string, fn: (...args: any[]) => unknown): void;
   /** Set by the commit feature, which registers first. */
   commitView?: CommitViewBridge;
+  captureHistory?: (paths: string[]) => () => void;
 }

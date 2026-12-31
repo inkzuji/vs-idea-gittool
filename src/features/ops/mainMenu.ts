@@ -36,6 +36,7 @@ export function fileActions(): MenuItem[] {
   return [
     item(translate('Commit File'), 'ideagittool.commit', { args: a }),
     item(translate('Add'), 'ideagittool.addToVcs', { icon: 'general/add', args: a }),
+    item(translate('Open Git Exclude File'), 'ideagittool.openExclude', { args: a }),
     item(translate('Add to .gitignore'), 'ideagittool.addToGitignore', { args: a }),
     sep(),
     item(translate('Annotate with Git Blame'), 'ideagittool.annotate', { args: a }),
@@ -76,6 +77,8 @@ export function mainMenuItems(repo: Repository | undefined): MenuItem[] {
   items.push(
     sep(),
     item(translate('Branches…'), 'ideagittool.branches', { icon: 'general/vcs', shortcut: 'Ctrl+Shift+`', args: root }),
+    item(translate('Restore Deleted Branch…'), 'ideagittool.restoreDeletedBranch'),
+    item(translate('Clean Up Branches…'), 'ideagittool.cleanupBranches', { args: root }),
     item(translate('New Branch…'), 'ideagittool.createBranch', { icon: 'general/add', shortcut: 'Ctrl+Alt+N', args: root }),
     item(translate('New Tag…'), 'ideagittool.createTag', { args: root }),
     item(translate('Reset HEAD…'), 'ideagittool.resetHead', { args: root }),
@@ -114,7 +117,12 @@ export function mainMenuItems(repo: Repository | undefined): MenuItem[] {
     item(translate('VCS Operations Popup…'), 'ideagittool.vcsOperationsPopup', { shortcut: MAC ? '⌃V' : 'Alt+`' }),
   );
   if (op === 'revert') items.push(sep(), item(translate('Abort Revert'), 'ideagittool.abortOperation', { args: root }));
-  if (op === 'cherry-pick') items.push(sep(), item(translate('Continue Cherry-Pick'), 'ideagittool.continueOperation', { args: root }), item(translate('Abort Cherry-Pick'), 'ideagittool.abortOperation', { args: root }));
+  if (op === 'cherry-pick') items.push(
+    sep(),
+    item(translate('Continue Cherry-Pick'), 'ideagittool.continueOperation', { args: root }),
+    item(translate('Skip Commit'), 'ideagittool.skipCommit', { args: root }),
+    item(translate('Abort Cherry-Pick'), 'ideagittool.abortOperation', { args: root }),
+  );
   return items;
 }
 

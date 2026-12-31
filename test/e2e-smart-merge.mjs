@@ -9,6 +9,8 @@
 import { execSync } from 'node:child_process';
 import { readFileSync, writeFileSync } from 'node:fs';
 
+export const settings = { 'ideagittool.update.saveChangesPolicy': 'stash' };
+
 const sh = (cwd, cmd) => execSync(cmd, { cwd, stdio: 'pipe' }).toString();
 
 async function findFrame(window, selector, text, timeout = 15000) {
@@ -122,7 +124,7 @@ export async function run({ window, shot, command, sleep, workspace, userData })
   await sleep(3000);
   // The Commit tool window took the focus with the dialog; open the file with Quick Open.
   await window.evaluate(() => (document.activeElement)?.blur?.());
-  await window.keyboard.press('Control+P');
+  await window.keyboard.press(process.platform === 'darwin' ? 'Meta+P' : 'Control+P');
   await sleep(600);
   await window.keyboard.type('app.py');
   await sleep(800);

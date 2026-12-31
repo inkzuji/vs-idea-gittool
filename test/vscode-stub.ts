@@ -35,8 +35,14 @@ export const ProgressLocation = { Notification: 15, Window: 10 };
 /** Where a panel opens. A dialog reads `Active` before it asks for its panel. */
 export const ViewColumn = { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3, Four: 4, Five: 5, Six: 6, Seven: 7, Eight: 8, Nine: 9 };
 export const ConfigurationTarget = { Global: 1, Workspace: 2, WorkspaceFolder: 3 };
+export const authentication = { getSession: async () => undefined };
 export const commands = { executeCommand: async (): Promise<unknown> => undefined };
+export const ColorThemeKind = { Dark: 2, HighContrast: 3 };
+export const languages = { registerCodeLensProvider: () => ({ dispose() {} }) };
 export const window = {
+  registerWebviewViewProvider: () => ({ dispose() {} }),
+  registerFileDecorationProvider: () => ({ dispose() {} }),
+  activeColorTheme: { kind: ColorThemeKind.Dark },
   onDidChangeActiveColorTheme: () => ({ dispose() {} }),
   showWarningMessage: async () => undefined,
   createOutputChannel: () => ({ appendLine() {}, show() {} }),
@@ -45,6 +51,11 @@ export const l10n = {
   bundle: undefined,
   t: (message: string, ...args: unknown[]) => message.replace(/\{(\d+)\}/g, (m, i) => (i < args.length ? String(args[i]) : m)),
 };
+export class FileSystemError extends Error {
+  constructor(readonly code: string) { super(code); }
+  static FileNotFound() { return new FileSystemError('FileNotFound'); }
+  static NoPermissions() { return new FileSystemError('NoPermissions'); }
+}
 export class Disposable {
   constructor(private fn: () => void) {}
   dispose() {

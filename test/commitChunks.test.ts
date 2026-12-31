@@ -300,6 +300,21 @@ test('commitIndex with a staged rename and an added file', async t => {
 
 // ---------------------------------------------------------------- F6: amend an older commit
 
+test('direct Amend of a protected HEAD fails before writing the real or temporary index', async t => {
+  const { sh, repo, c } = await setup(t);
+  sh('git add f.txt && git update-ref refs/remotes/origin/main HEAD');
+  const before = sh('git rev-parse HEAD :f.txt');
+  const exec = repo.exec.bind(repo);
+  repo.exec = (args, options) => {
+    assert.ok(['rev-parse', 'for-each-ref'].includes(args[0]), args.join(' '));
+    return exec(args, options);
+  };
+  for (const commit of [commitIndex, commitChanges]) {
+    await assert.rejects(commit(repo, [c], 'protected', { ...opts, amend: true }), /Cannot rewrite commits/);
+  }
+  assert.equal(sh('git rev-parse HEAD :f.txt'), before);
+});
+
 test('verifyAmendTarget: reachable commits pass; the root and foreign hashes are refused', async t => {
   const { sh, repo } = await setup(t);
   sh('git commit -qam second');
@@ -452,4 +467,16 @@ test('staging area: a commit of thousands of staged files, with names that must 
   assert.equal(sh('git show HEAD:[id].ts'), '[id].ts\n', 'the committed content is the file\'s');
   // The other staged files stay staged, and nothing is left in the working tree as a change.
   assert.deepEqual(sh('git status --porcelain').trim().split('\n').sort(), ['A  d.ts', 'A  i.ts']);
+});
+
+test('index-only commit removes staged deletions without deleting a recreated working file', async t => {
+  const { dir, sh, repo } = makeRepo(t);
+  write(dir, 'a.txt', 'original');
+  sh('git add a.txt');
+  sh('git commit -qm initial');
+  sh('git rm --cached -q a.txt');
+  const state = await refresh(repo);
+  await commitIndex(repo, state.changes, 'remove from index', opts);
+  assert.equal(sh('git ls-tree HEAD a.txt'), '');
+  assert.equal(read(dir, 'a.txt'), 'original');
 });

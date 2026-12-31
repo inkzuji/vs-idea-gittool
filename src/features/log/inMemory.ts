@@ -218,12 +218,27 @@ export async function undoEdit(repo: Repository, r: EditResult, operation: strin
  */
 export async function addCommitsToRemoteBranch(repo: Repository, hashes: string[], remote: string, branch: string, progress?: (text: string) => void): Promise<string | null> {
   progress?.(translate('Fetching remote branch…'));
-  await repo.exec(['fetch', remote, `refs/heads/${branch}:refs/remotes/${remote}/${branch}`]);
+  await repo.batch(() => repo.exec(['fetch', '--', remote, `refs/heads/${branch}:refs/remotes/${remote}/${branch}`]));
   const tip = (await repo.execText(['rev-parse', '--verify', `refs/remotes/${remote}/${branch}^{commit}`], { quiet: true })).trim();
   progress?.(translate('Cherry-picking commits in memory…'));
+  // Log rows can be reversed or filtered. Walk ancestry across gaps, but replay only selected objects.
+  const selected = new Set(hashes);
+  for (const hash of selected) {
+    if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(hash)) throw new InMemoryError(translate('Commit {0} is not found in {1}', hash, repo.name));
+  }
+  const order = await repo.execText(['rev-list', '--topo-order', '--reverse', '--stdin'], {
+    input: [...selected, `^${tip}`].join('\n') + '\n', quiet: true,
+  });
   let base = tip;
-  for (const h of hashes) {
-    const n = await cherryPickInMemory(repo, await commitInfo(repo, h), base);
+  for (const h of order.split('\n')) {
+    if (!selected.has(h)) continue;
+    const commit = await commitInfo(repo, h);
+    // A root adds its files to an empty base. Never replace the remote tree with the root's tree.
+    if (!commit.parents.length) {
+      const empty = (await repo.execText(['mktree'], { input: '', quiet: true })).trim();
+      commit.parents.push(await commitTree(repo, empty, [], '', commit));
+    }
+    const n = await cherryPickInMemory(repo, commit, base);
     if (n) base = n;
   }
   return base === tip ? null : base;

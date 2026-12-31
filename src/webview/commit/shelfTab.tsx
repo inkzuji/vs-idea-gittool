@@ -206,14 +206,19 @@ export function ShelfTab({ state }: { state: CommitViewState }) {
         onOpen={n => n.data?.kind === 'file' && showDiff([n])}
         onContextMenu={contextMenu}
         onKeyDown={onKeyDown}
-        emptyText={
+        emptyText={state.shelfError ? (
+          <>
+            <div class="error-text">{state.shelfError}</div>
+            <button class="link" onClick={() => send('shelfLocation')}>{t('Change Shelf Location…')}</button>
+          </>
+        ) : (
           <>
             <div>{t('No shelved changes')}</div>
             <div class="secondary" style={{ marginTop: '4px' }}>
               {t('Use Shelve Changes in the Commit tab to put changes aside')}
             </div>
           </>
-        }
+        )}
       />
     </>
   );

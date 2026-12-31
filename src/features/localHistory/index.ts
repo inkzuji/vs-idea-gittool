@@ -21,6 +21,7 @@ export function localHistory(): LocalHistoryRecorder | undefined {
  */
 export function register(ctx: Ctx) {
   const rec = new LocalHistoryRecorder(ctx);
+  ctx.captureHistory = paths => rec.captureChanges(paths);
   recorder = rec;
   ctx.extension.subscriptions.push(rec);
 

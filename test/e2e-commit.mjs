@@ -60,7 +60,9 @@ export async function run({ window, shot, sleep, workspace }) {
   await sleep(1000);
   await shot('commit-view');
 
-  // 1. Commit only src/file1.ts.
+  // The global Commit action selects the active list. Narrow it to just src/file1.ts.
+  const selected = frame.locator('.changes-tree .tree-check:checked');
+  if (await selected.count()) await selected.first().click();
   await frame.click('.tree-row:has-text("file1.ts") .tree-check');
   await frame.fill('.message-box textarea', 'e2e commit from IdeaGitTool');
   await frame.click('.commit-buttons .btn:has-text("Commit")');

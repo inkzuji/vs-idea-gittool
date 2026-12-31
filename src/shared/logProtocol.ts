@@ -3,6 +3,7 @@ import type { Change, CommitDetails, GraphRow, Ref } from './types';
 import { DEFAULT_COLUMN_ORDER, LogColumn } from './logColumns';
 
 export interface LogFiltersDto {
+  command?: string;
   branches: string[];
   users: string[];
   since?: number;
@@ -18,7 +19,7 @@ export interface LogFiltersDto {
 }
 
 export interface LogOptionsDto {
-  sort: 'topo' | 'date';
+  sort: 'topo' | 'date' | 'linearize';
   firstParent: boolean;
   noMerges?: boolean;
   collapseLinear?: boolean;
@@ -29,8 +30,8 @@ export interface LogOptionsDto {
 /** View options shared by all log tabs (IntelliJ VcsLogUiProperties). */
 export interface LogUiSettings {
   showBranches: boolean;
-  columns: { author: boolean; date: boolean; hash: boolean; signature: boolean };
-  columnWidths: { author: number; date: number; hash: number; signature: number };
+  columns: { author: boolean; date: boolean; hash: boolean; signature: boolean; checks: boolean };
+  columnWidths: { author: number; date: number; hash: number; signature: number; checks: number };
   /** Display order of the table columns, dragged on the rows (#41). */
   columnOrder: LogColumn[];
   compactRefs: boolean;
@@ -68,8 +69,8 @@ export interface LogUiSettings {
 
 export const DEFAULT_LOG_SETTINGS: LogUiSettings = {
   showBranches: true,
-  columns: { author: true, date: true, hash: false, signature: false },
-  columnWidths: { author: 120, date: 140, hash: 80, signature: 28 },
+  columns: { author: true, date: true, hash: false, signature: false, checks: false },
+  columnWidths: { author: 120, date: 140, hash: 80, signature: 28, checks: 100 },
   columnOrder: [...DEFAULT_COLUMN_ORDER],
   compactRefs: true,
   showTagNames: false,

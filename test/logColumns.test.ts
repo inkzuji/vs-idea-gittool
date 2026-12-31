@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { DEFAULT_COLUMN_ORDER, dropColumn, dropTarget, isDefaultColumnOrder, LogColumn, moveColumn, normalizeColumnOrder } from '../src/shared/logColumns';
 
-const DEFAULT: LogColumn[] = ['subject', 'author', 'date', 'hash', 'signature'];
+const DEFAULT: LogColumn[] = ['subject', 'author', 'date', 'hash', 'signature', 'checks'];
 
 test('default column order', () => {
   assert.deepEqual([...DEFAULT_COLUMN_ORDER], DEFAULT);
@@ -16,12 +16,12 @@ test('normalizeColumnOrder: missing or invalid saved order gives the default', (
 });
 
 test('normalizeColumnOrder: drops unknown and duplicate entries, appends missing ones', () => {
-  assert.deepEqual(normalizeColumnOrder(['date', 'bogus', 'date', 'author']), ['date', 'author', 'subject', 'hash', 'signature']);
+  assert.deepEqual(normalizeColumnOrder(['date', 'bogus', 'date', 'author']), ['date', 'author', 'subject', 'hash', 'signature', 'checks']);
 });
 
 test('moveColumn inserts before the target or at the end', () => {
-  assert.deepEqual(moveColumn(DEFAULT, 'date', 'subject'), ['date', 'subject', 'author', 'hash', 'signature']);
-  assert.deepEqual(moveColumn(DEFAULT, 'subject', null), ['author', 'date', 'hash', 'signature', 'subject']);
+  assert.deepEqual(moveColumn(DEFAULT, 'date', 'subject'), ['date', 'subject', 'author', 'hash', 'signature', 'checks']);
+  assert.deepEqual(moveColumn(DEFAULT, 'subject', null), ['author', 'date', 'hash', 'signature', 'checks', 'subject']);
 });
 
 test('moveColumn next to its own position is a no-op', () => {
@@ -31,7 +31,7 @@ test('moveColumn next to its own position is a no-op', () => {
 
 test('moveColumn keeps hidden columns in place', () => {
   // hash hidden: visible order subject, author, date, signature; drop signature before date.
-  assert.deepEqual(moveColumn(DEFAULT, 'signature', 'date'), ['subject', 'author', 'signature', 'date', 'hash']);
+  assert.deepEqual(moveColumn(DEFAULT, 'signature', 'date'), ['subject', 'author', 'signature', 'date', 'hash', 'checks']);
 });
 
 test('dropTarget picks the first column whose midpoint is right of the pointer', () => {
@@ -61,18 +61,18 @@ test('dropColumn past the last visible column keeps hidden columns in place (rev
   // Default setup: hash and signature hidden. Dropping Date after the last visible column changes nothing.
   assert.deepEqual(dropColumn(DEFAULT, ['subject', 'author', 'date'], 'date', null), DEFAULT);
   // Author dropped at the end goes right after Date, before the hidden Hash.
-  assert.deepEqual(dropColumn(DEFAULT, ['subject', 'author', 'date'], 'author', null), ['subject', 'date', 'author', 'hash', 'signature']);
+  assert.deepEqual(dropColumn(DEFAULT, ['subject', 'author', 'date'], 'author', null), ['subject', 'date', 'author', 'hash', 'signature', 'checks']);
   // Every fixed column hidden: dragging Subject changes nothing.
   assert.deepEqual(dropColumn(DEFAULT, ['subject'], 'subject', null), DEFAULT);
   // A drop before a visible column is a plain move.
-  assert.deepEqual(dropColumn(DEFAULT, ['subject', 'author', 'date'], 'date', 'subject'), ['date', 'subject', 'author', 'hash', 'signature']);
+  assert.deepEqual(dropColumn(DEFAULT, ['subject', 'author', 'date'], 'date', 'subject'), ['date', 'subject', 'author', 'hash', 'signature', 'checks']);
 });
 
 test('drops preserve hidden slots even when the visible order changes', () => {
   const visible: LogColumn[] = ['subject', 'date'];
   assert.deepEqual(dropColumn(DEFAULT, visible, 'subject', 'date'), DEFAULT);
   assert.deepEqual(dropColumn(DEFAULT, visible, 'date', null), DEFAULT);
-  assert.deepEqual(dropColumn(DEFAULT, visible, 'subject', null), ['date', 'author', 'subject', 'hash', 'signature']);
+  assert.deepEqual(dropColumn(DEFAULT, visible, 'subject', null), ['date', 'author', 'subject', 'hash', 'signature', 'checks']);
 });
 
 test('each modifier blocks a pending column drag', () => {

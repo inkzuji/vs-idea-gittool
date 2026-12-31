@@ -25,7 +25,7 @@ code --install-extension ideagittool.ideagittool
 
 Or search for **IdeaGitTool** in the Extensions view, or use the [Marketplace page](https://marketplace.visualstudio.com/items?itemName=ideagittool.ideagittool). VS Code updates the extension automatically when a new version is published.
 
-**Requirements:** VS Code 1.90 or later, and Git 2.25 or later on your `PATH` (or set `ideagittool.gitPath`). The log actions that edit commits without touching the working tree (Drop / Extract Selected Changes, Add Commits to Remote Branch) need Git 2.40 or later, and the `--update-refs` rebase option needs Git 2.38 or later.
+**Requirements:** VS Code 1.90 or later, and Git 2.25 or later on your `PATH` (or set `ideagittool.gitPath`). The log actions that edit commits without touching the working tree (Drop / Extract Selected Changes, Add Commits to Remote Branch, Push Selected Commits) need Git 2.40 or later, and the `--update-refs` rebase option needs Git 2.38 or later.
 
 ### From the .vsix package
 
@@ -61,7 +61,10 @@ code --install-extension ideagittool-*.vsix
 
 **Git log** (in the **Git** panel at the bottom; `ideagittool.log.showInEditor` opens it in the editor, like Rebased)
 - Commit graph with IntelliJ lane colors, ref labels, current-branch highlight, lazy loading.
-- Filter bar: *Text or hash* (regex, match case), Branch, User, Date, Paths; Graph Options (By Commit Date / Topologically, First Parent, No Merges); View Options; Go to Hash/Branch/Tag; extra tabs (Alt+G).
+- The log defaults to *By Commit Date*. *Linearize Merges* applies only to the full graph with *First Parent* and *No Merges* both off.
+- *Show Git Log for Command…* accepts branch and path filters. A branch selection narrows `--all`. A command that fixes a revision range or a path disables the corresponding filter.
+- *Push Selected Commits…* and *Add Commits to Remote Branch…* fetch the target and preview the commits to push. Both replay only the selected commits on the fetched tip, parents first, even when the log uses `--reverse`. If the remote advances, refresh the preview before retrying a rejected push.
+- Filter bar: *Text or hash* (regex, match case), Branch, User, Date, Paths; Graph Options (By Commit Date / Topologically / Linearize Merges, First Parent, No Merges); View Options; Go to Hash/Branch/Tag; extra tabs (Alt+G).
 - Branches pane: HEAD / Local / Remote / Tags, favorites, ahead/behind, group by directory, full branch context menu.
 - Changed files of the selected commits and the commit details panel ("In N branches … Show all").
 - Commit context menu: Copy Revision Number, Create Patch, Cherry-Pick, Checkout, Show Repository at Revision, Compare, Reset Current Branch to Here, Revert, Undo Commit, Edit Commit Message, Fixup, Squash Into, Drop, Squash Commits, Interactively Rebase from Here, Push All up to Here, New Branch, New Tag, Go to Child/Parent.
@@ -73,9 +76,10 @@ code --install-extension ideagittool-*.vsix
 
 **Commit tool window** (activity bar)
 - Commit / Shelf / Stash / Branches tabs. Changelists, Unversioned Files, Merge Conflicts, checkboxes, Group By, speed search, drag & drop. *Show Diff Preview* (⋮ Options) shows the selected file's diff on a single click or arrow key, like IntelliJ's diff preview.
-- Amend (also of older commits), commit message history, Commit / Commit and Push…, commit options (Author, Sign-off, extra commit for file movements). Commits exactly the checked files, without the staging area; with the staging area enabled, it commits what is staged.
+- Amend (also of older commits), commit message history, Commit / Commit and Push…, commit options (Author, Sign-off, extra commit for file movements). Commits exactly the checked files, without the staging area; in staging mode it reads the checked files from the index.
 - **Generate Commit Message with AI**: the sparkle button next to the message history sends the diff of the checked files to the configured AI provider — OpenAI-compatible endpoints (OpenAI, DeepSeek, Kimi, Qwen, Ollama, LM Studio, internal gateways) or the Anthropic Messages API — and streams the message into the box, like IntelliJ's AI Assistant. Style follows the repository's recent commits and `ideagittool.ai.language`; `ideagittool.ai.prompt` replaces the built-in instructions (e.g. to enforce Conventional Commits); the diff is capped at `ideagittool.ai.maxDiffChars`. Generating keeps the box read-only and blocks Commit; cancelling or a failure restores the previous message. API keys are optional, stored per provider in SecretStorage (command *Set API Key for AI Commit Messages…*); an empty key sends no auth header (internal gateways).
-- Shelve / Unshelve (untracked files included), Stash / Unstash dialogs, Rollback, Add to VCS, Add to .gitignore.
+- *Shelve Changes…* and *Shelve Silently* accept tracked and untracked files together and exclude ignored files and conflicts. Use *Change Shelf Location…* to reconnect an unavailable folder or switch folders. The original data stays in place.
+- Unshelve, Stash / Unstash dialogs, Rollback, Add to VCS, Add to .gitignore.
 - Conflicts dialog in IntelliJ's iterative mode (Rebased default): Unresolved / Resolved groups with `resolved/total` badges, inline Accept buttons, Accept ‘Yours’ / ‘Theirs’ and Revert Conflict Resolution in the context menu, Resolve All Simple Conflicts with its status, Group by directory, Close / Accept and Finish / Resolve Manually (Review Changes). Partially merged files are saved by the merge window's *Save and Close* and continue where they were left when reopened; files are marked resolved in git by *Accept and Finish*.
 - Conflicts open where IntelliJ opens them: when a merge, rebase, cherry-pick, revert, pull, update, checkout, Unstash or Unshelve stops with conflicts, the Conflicts dialog opens right away; a notification only appears when you close it with conflicts left. When Smart Merge / Smart Checkout / Update restores your stashed or shelved changes with conflicts, the dialog says "Uncommitted changes that were saved before merge have conflicts with files from feature" and the merge window shows "Uncommitted changes from the stash" / "Changes from feature"; like IntelliJ the stash (shelf) is kept, drop it once you no longer need it. After a merge's or rebase's conflicts are all resolved, the merge is committed and the rebase continues.
 - A file with conflicts opened in the editor gets *Resolve Conflicts… (IdeaGitTool)* in the editor title and as a CodeLens above the first conflict marker; it opens the Conflicts dialog with the file's merge window.
@@ -84,6 +88,7 @@ code --install-extension ideagittool-*.vsix
 - Rollback File…, Remove from VCS, Revert Resolved, Copy Path/Reference…, Create Patch dialog.
 - **Select the changes to commit, by chunk or by line**: right-click a modified text file and choose *Select Changes to Commit…*, then pick the chunks or the lines in the diff. The changes that are not selected stay in the working tree and content that is already staged is kept; chunks of one file can go to different changelists.
 - **Optional staging area** (`ideagittool.commit.stagingArea`, off by default): Staged and Unstaged groups, stage and unstage whole files or single chunks, and commit exactly the staged files that are checked. *Compare HEAD, Staged and Local Versions* shows the three versions side by side with the staged one editable. Changelists are kept when you switch back.
+- A partially staged file has two previews, HEAD to index and index to working tree. Only the Staged row has a commit checkbox. `ideagittool.commit.allWhenEmpty` is off by default. Enabling it allows *Commit All* for all tracked changes across repositories when nothing is checked or staged and there are no conflicts.
 - **Optional commit checks** (all off by default): before committing, reformat the selected files, optimize their imports, check them for errors reported by VS Code and for new TODOs, or run a VS Code task. Partial and staged commits are never rewritten, only checked; an untrusted workspace runs no check. Configure them under *Commit Checks…* in the gear menu.
 
 **Local History**
@@ -94,12 +99,15 @@ code --install-extension ideagittool-*.vsix
 - **Branches** tab of the Commit tool window (Ctrl+Shift+`), laid out like IntelliJ's branches popup: search field ("Search for branches and actions", matches highlighted) with Fetch and settings (Group by Directory, Show Recent Branches, Show Tags, …); Update Project…, Commit…, Push…, the Abort / Continue actions of an ongoing merge or rebase, New Branch…, Checkout Tag or Revision…; then Recent / Local / Remote / Tags grouped by directory, with the current branch, favorites (click the star), incoming / outgoing counts and a `›` that opens the branch actions (Checkout, New Branch from, Checkout and Rebase, Compare, Show Diff with Working Tree, Rebase onto, Merge into, Pull using Rebase/Merge, Update, Push, Rename, Delete, …). Double-click checks a branch out; smart checkout when local changes are in the way.
 - Dialogs: Push (Force Push, push tags, Run Git hooks), Push Rejected, Update Project, Pull, Fetch, Merge, Rebase, interactive rebase (Rebasing Commits), Reset HEAD, New Branch, Tag, Remotes, Clone, Edit Commit Message, Create Patch.
 - Git menu (`IdeaGitTool: Git Menu…`) and VCS Operations Popup (Alt+`).
-- Update Project cleans the working tree using Stash or Shelve; Reset to the Remote Branch and Update Force-Pushed Branch.
+- Update Project, Smart Checkout and Smart Merge default to Shelve (`ideagittool.update.saveChangesPolicy`). Staged changes trigger Stash with index restoration. Update Project leaves untracked files in place. Reset to the Remote Branch and Update Force-Pushed Branch are also available.
+- Deleting unmerged local branches requires confirmation before deletion starts. *Restore Deleted Branch…* is available during the current session.
+- Cherry-Pick adds the source hash for commits published to protected branches by default (`ideagittool.cherryPick.addSource`). When more groups are waiting, use *Continue Cherry-Pick* or *Skip Commit* after resolving a conflict. Regular commits and pushes are blocked for that repository until the queue finishes or you abort. Abort discards the queue and keeps completed groups.
+- If amending an older commit stops at a rebase conflict, the extension identifies any stash it kept. When the rebase finishes or you abort it, choose *Restore with Index* to recover staged and working tree changes separately. The stash stays available as a backup.
 - Worktrees view and New Worktree dialog; synchronous branch control across several repositories.
 - Every git command is shown in the *IdeaGitTool: Git Console* output channel.
 - **Protected branches** (`ideagittool.protectedBranches`, `main;master` by default): branch names or regular expressions separated by semicolons. They cannot be force pushed to, and commits already published to them cannot be rewritten.
 - **Branch operations on several repositories**: every repository is checked before the first one is touched. When some fail, the result is listed per repository with an option to undo the ones that succeeded. The undo is local only and is refused when HEAD or the working tree changed since.
-- **Update Info**: after an update, the result of each repository, with the commits of the one you select. Controlled by `ideagittool.update.showInfo`, which opens it after every update by default.
+- **Update Info**: after an update, the result of each repository, with incoming commits from the pre-update HEAD to the fetched upstream snapshot. Replayed local commits are excluded. An automatic update after a rejected push records the snapshot before retrying. A Pull with no incoming commits clears the previous list for that repository. Controlled by `ideagittool.update.showInfo`, which opens it after every update by default.
 - **Automatic fetch** (`ideagittool.fetch.autoFetch`, off by default): fetches from all remotes in the background every `ideagittool.fetch.intervalMinutes`.
 
 ## Settings
@@ -122,7 +130,6 @@ An extension cannot draw floating popups over the VS Code workbench or add menus
 Other limitations:
 - In a workspace with several repositories, file history and branch comparison show one repository (as in IntelliJ), and the combined log orders commits by date.
 - With synchronous branch control, branch submenu labels use the first repository's current branch name.
-- *Linearize Merges* is not offered (IntelliJ shows it only behind an internal registry flag).
 - Opening a worktree always uses a new window.
 
 ## Development

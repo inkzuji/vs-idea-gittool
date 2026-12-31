@@ -6,7 +6,7 @@ import { checkFiles, FileChecks, needsBaseline, selectedFiles } from './commitCh
 import { pickCheckTask, runCheckTask } from './commitCheckTask';
 
 const section = 'ideagittool.commit.checks';
-const keys = ['reformat', 'optimizeImports', 'analyze', 'todo', 'runTask', 'afterCommit'] as const;
+const keys = ['reformat', 'optimizeImports', 'rearrange', 'cleanup', 'copyright', 'dependencies', 'analyze', 'todo', 'runTask', 'afterCommit'] as const;
 type Options = Record<typeof keys[number], boolean>;
 
 /** The VS Code surface the checks use. Tests replace it; production always uses the real API. */
@@ -24,6 +24,10 @@ export async function configureCommitChecks(): Promise<void> {
   const current = settings();
   const labels: Record<keyof Options, string> = {
     reformat: translate('Reformat Code'),
+    rearrange: translate('Rearrange Code'),
+    cleanup: translate('Cleanup'),
+    copyright: translate('Update Copyright'),
+    dependencies: translate('Check Dependency Diagnostics'),
     optimizeImports: translate('Optimize Imports'),
     analyze: translate('Analyze Code (VS Code Errors)'),
     todo: translate('Check New TODOs'),
@@ -45,7 +49,7 @@ export async function configureCommitChecks(): Promise<void> {
   }
 }
 
-interface CheckPlan extends FileChecks {
+interface CheckPlan extends Required<FileChecks> {
   files: Change[];
   bases: Map<string, string>;
   runTask: boolean;
@@ -77,6 +81,10 @@ async function decision(problems: string[], push: boolean, after: boolean): Prom
   }
 }
 
+function hasFileChecks(options: FileChecks) {
+  return options.reformat || options.optimizeImports || options.rearrange || options.cleanup || options.copyright || options.dependencies || options.analyze || options.todo;
+}
+
 async function runChecks(included: Change[], push: boolean, options: Options, after?: CheckPlan): Promise<boolean> {
   const title = after ? translate('Running Checks After Commit') : translate('Running Commit Checks');
   for (;;) {
@@ -90,7 +98,7 @@ async function runChecks(included: Change[], push: boolean, options: Options, af
       const result = await api.window.withProgress({ title, location: api.ProgressLocation.Notification, cancellable: true }, async (progress, token) => {
         const plan: CheckPlan = after ?? {
           ...options,
-          files: options.reformat || options.optimizeImports || options.analyze || options.todo ? await selectedFiles(included, token) : [],
+          files: hasFileChecks(options) ? await selectedFiles(included, token) : [],
           bases: new Map(),
         };
         if (delay) {
@@ -101,10 +109,10 @@ async function runChecks(included: Change[], push: boolean, options: Options, af
               plan.bases.set(root, (await git(['rev-parse', '--verify', 'HEAD'], { cwd: root, quiet: true, token })).stdout.trim());
             }
           }
-          pending = { ...plan, reformat: false, optimizeImports: false };
+          pending = { ...plan, reformat: false, optimizeImports: false, cleanup: false, rearrange: false, copyright: false, dependencies: false };
         }
         const checks = delay ? { ...plan, analyze: false, todo: false } : plan;
-        const errors = checks.reformat || checks.optimizeImports || checks.analyze || checks.todo
+        const errors = hasFileChecks(checks)
           ? await checkFiles(plan.files, checks, plan.bases, token, api) : [];
         if (task && !token.isCancellationRequested) {
           progress.report({ message: task.name });
@@ -136,8 +144,8 @@ async function runChecks(included: Change[], push: boolean, options: Options, af
 export async function runCommitChecks(included: Change[], push: boolean, partial = false): Promise<boolean> {
   deferred.delete(included);
   const options = settings();
-  if (partial) options.reformat = options.optimizeImports = options.runTask = false;
-  if (!options.reformat && !options.optimizeImports && !options.analyze && !options.todo && !options.runTask) return true;
+  if (partial) options.reformat = options.optimizeImports = options.rearrange = options.cleanup = options.copyright = options.runTask = false;
+  if (!hasFileChecks(options) && !options.runTask) return true;
   return runChecks(included, push, options);
 }
 

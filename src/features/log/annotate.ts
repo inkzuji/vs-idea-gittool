@@ -108,7 +108,7 @@ function options(): AnnotateOptions {
     showAuthor: c.get('showAuthor', true),
     names: c.get('names', 'first'),
     colors: c.get('colors', 'order'),
-    ignoreWhitespace: c.get('ignoreWhitespace', false),
+    ignoreWhitespace: c.get('ignoreWhitespace', true),
     detectMovementsWithinFile: c.get('detectMovementsWithinFile', false),
     detectMovementsAcrossFiles: c.get('detectMovementsAcrossFiles', false),
     preferCommitDate: c.get('preferCommitDate', false),

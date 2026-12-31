@@ -21,7 +21,7 @@ const L10N_CALL = /\bl10n\.t\(\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|(`))
 const T_CALL = /(?<![\w$.])t\(\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|(`))/g;
 const TRANSLATE_CALL = /\btranslate\(\s*(?:'((?:\\.|[^'\\])*)'|"((?:\\.|[^"\\])*)"|(`))/g;
 const IMPORTS_T = /import\s*(?:type\s*)?\{[^}]*\b(?:t|Translate)\b[^}]*\}\s*from\s*'[^']*\/l10n'/;
-const IMPORTS_TRANSLATE = /import\s*\{[^}]*\btranslate\b[^}]*\}\s*from\s*'[^']*\/shared\/l10n'/;
+const IMPORTS_TRANSLATE = /import\s*\{[^}]*\btranslate\b[^}]*\}\s*from\s*'[^']*\/(?:shared\/)?l10n'/;
 // Value of a string literal of our own sources.
 const literal = (raw, quote) => new Function(`return ${quote}${raw}${quote}`)();
 

@@ -57,6 +57,7 @@ export function mergeByName(refs: Ref[]): MergedRef[] {
     const upstreams = new Set(all.map(r => r.upstream));
     return {
       ...all[0],
+      deleteDisabled: all.some(r => r.current || r.deleteDisabled),
       current: all.every(r => r.current),
       favorite: all.every(r => r.favorite),
       ahead: sum('ahead'),
@@ -73,7 +74,7 @@ function expand(refs: MergedRef[]): Ref[] {
 }
 
 function canDelete(refs: Ref[]) {
-  return refs.length > 0 && (refs.every(r => r.type === 'tag') || refs.every(r => r.type === 'local' || r.type === 'remote')) && refs.some(r => !r.current);
+  return refs.length > 0 && (refs.every(r => r.type === 'tag') || refs.every(r => r.type === 'local' || r.type === 'remote')) && refs.every(r => !r.current && !r.deleteDisabled);
 }
 
 function deleteSelection(refs: Ref[]) {
@@ -214,6 +215,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
   };
 
   const filterBy = (n: Node) => {
+    if (store.commandScope?.fixedBranches) return;
     if (n.key === 'head') return void store.setFilters({ ...store.filters, branches: ['HEAD'] });
     const r = n.data?.ref;
     if (r) void store.setFilters({ ...store.filters, branches: [r.name] });
@@ -237,7 +239,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
   const byRepository = store.init.multi && settings.branchesGroupByRepository;
   const settingsMenu = (): MenuEntry[] => [
     { separator: true, label: t('On Single Click') },
-    { label: t('Update Branch Filter'), checked: settings.branchesSingleClickFilter, action: () => store.updateSettings({ branchesSingleClickFilter: true, branchesSingleClickNavigate: false }) },
+    { label: t('Update Branch Filter'), disabled: store.commandScope?.fixedBranches, checked: settings.branchesSingleClickFilter, action: () => store.updateSettings({ branchesSingleClickFilter: true, branchesSingleClickNavigate: false }) },
     { label: t('Navigate Log to Branch Head'), checked: settings.branchesSingleClickNavigate, action: () => store.updateSettings({ branchesSingleClickNavigate: true, branchesSingleClickFilter: false }) },
     { separator: true },
     // Group by Directory and Group by Repository exclude each other: turning one on turns the other off.
@@ -330,7 +332,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
           onContextMenu={(e, selected) => {
             const r = selected[0]?.data?.ref;
             if (r && selected.length === 1) {
-              showMenu([{ label: t('Update Branch Filter'), action: () => filterBy(selected[0]) }, { label: t('Navigate Log to Branch Head'), icon: 'general/locate', action: () => navigate(selected[0]) }, { separator: true }, ...refActions(r, current)], anchorAt(e));
+              showMenu([{ label: t('Update Branch Filter'), disabled: store.commandScope?.fixedBranches, action: () => filterBy(selected[0]) }, { label: t('Navigate Log to Branch Head'), icon: 'general/locate', action: () => navigate(selected[0]) }, { separator: true }, ...refActions(r, current)], anchorAt(e));
             } else if (selected.length > 1) {
               const refs = expand(selected.map(n => n.data?.ref).filter((x): x is MergedRef => !!x));
               const withHead = selected.some(n => n.key === 'head');
@@ -339,7 +341,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
               const pairRoot = refs[0]?.root ?? store.root;
               showMenu(
                 [
-                  { label: t('Update Branch Filter'), action: () => void store.setFilters({ ...store.filters, branches: refs.map(x => x.name) }) },
+                  { label: t('Update Branch Filter'), disabled: store.commandScope?.fixedBranches, action: () => void store.setFilters({ ...store.filters, branches: refs.map(x => x.name) }) },
                   { separator: true },
                   { label: t('Compare Branches'), disabled: !pair, action: () => pair && send('command', { id: 'ideagittool.compareRefs', args: { root: pairRoot, ...pair } }) },
                   { label: t('Show Files Diff'), disabled: !pair, action: () => pair && send('command', { id: 'ideagittool.compareRefs.files', args: { root: pairRoot, ...pair } }) },
@@ -354,7 +356,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
               const root = selected[0].data.root ?? store.root;
               showMenu(
                 [
-                  { label: t('Update Branch Filter'), action: () => filterBy(selected[0]) },
+                  { label: t('Update Branch Filter'), disabled: store.commandScope?.fixedBranches, action: () => filterBy(selected[0]) },
                   { separator: true },
                   { label: t('Edit Remote…'), action: () => send('command', { id: 'ideagittool.remotes', args: { root } }) },
                   { label: t('Remove Remote'), action: () => send('command', { id: 'ideagittool.remotes', args: { root } }) },
@@ -362,7 +364,7 @@ export function BranchesPanel({ onHide }: { onHide: () => void }) {
                 anchorAt(e),
               );
             } else if (selected[0]?.key === 'head') {
-              showMenu([{ label: t('Update Branch Filter'), action: () => filterBy(selected[0]) }, { label: t('New Branch…'), action: () => send('command', { id: 'ideagittool.createBranch', args: { root: store.root } }) }], anchorAt(e));
+              showMenu([{ label: t('Update Branch Filter'), disabled: store.commandScope?.fixedBranches, action: () => filterBy(selected[0]) }, { label: t('New Branch…'), action: () => send('command', { id: 'ideagittool.createBranch', args: { root: store.root } }) }], anchorAt(e));
             }
           }}
         />

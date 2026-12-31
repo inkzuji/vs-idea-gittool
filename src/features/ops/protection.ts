@@ -1,3 +1,4 @@
+import { githubProtection } from './github';
 import * as vscode from 'vscode';
 import type { Repository } from '../../git/repository';
 import { translate } from '../../shared/l10n';
@@ -15,8 +16,25 @@ export function branchProtection(patterns: string) {
   return (branch: string) => rules.some(rule => rule.name === branch || rule.pattern.test(branch));
 }
 
-function protectionFor(repo: Repository) {
-  return branchProtection(vscode.workspace.getConfiguration('ideagittool', vscode.Uri.file(repo.root)).get('protectedBranches', 'main;master'));
+export function protectionFor(repo: Repository) {
+  const local = branchProtection(vscode.workspace.getConfiguration('ideagittool', vscode.Uri.file(repo.root)).get('protectedBranches', 'main;master'));
+  const github = githubProtection(repo);
+  return (branch: string) => local(branch) || github.has(branch);
+}
+
+/** Shared policy for the log and branches pane. An invalid pattern must not enable deletion. */
+export function deletionGuard(repo: Repository) {
+  let matches: (name: string) => boolean;
+  try {
+    matches = protectionFor(repo);
+  } catch {
+    matches = () => true;
+  }
+  return (ref: Repository['refs'][number]) => {
+    if (ref.type === 'local') return !!ref.current;
+    if (ref.type !== 'remote') return false;
+    return matches(ref.name.slice((ref.remote?.length ?? ref.name.indexOf('/')) + 1));
+  };
 }
 
 /** Ordinary pushes remain available even if a protection rule needs fixing. */
@@ -26,6 +44,16 @@ export function forcePushProblem(repo: Repository, target: string): string | und
   } catch (error) {
     return error instanceof Error ? error.message : String(error);
   }
+}
+
+export async function publishedToProtectedBranch(repo: Repository, hash: string) {
+  const matches = protectionFor(repo);
+  const refs = await repo.execText(['for-each-ref', '--contains=' + hash, '--format=%(refname:strip=2)', 'refs/remotes'], { quiet: true });
+  return refs.split('\n').some(ref => {
+    if (!ref || ref.endsWith('/HEAD')) return false;
+    const remote = repo.remotes.filter(r => ref.startsWith(r.name + '/')).sort((a, b) => b.name.length - a.name.length)[0];
+    return !!remote && matches(ref.slice(remote.name.length + 1));
+  });
 }
 
 /** Multiple --contains options select refs containing ANY of the commits. Limit argv size for long rebases. */

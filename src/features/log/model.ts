@@ -1,3 +1,4 @@
+import { IndexedLog } from './indexedLog';
 import { logHash, logKey, logRoot } from '../../shared/logIdentity';
 import { GraphLayout, Segment } from '../../git/graph';
 import { LogStream } from '../../git/logStream';
@@ -17,6 +18,35 @@ const PAGE = 500;
 interface CommitSource {
   next(n: number): Promise<{ commits: Commit[]; done: boolean }>;
   dispose(): void;
+}
+
+/** Git topo-order emits a merged side before resuming the first parent. Keep one row
+ * of lookahead so the last side commit can reconnect across a page boundary. */
+class LinearizedLog implements CommitSource {
+  private pending?: Commit;
+  private readonly resume = new Set<string>();
+
+  constructor(private source: CommitSource, private connect: (from: string, to: string) => void) {}
+
+  async next(n: number) {
+    const page = await this.source.next(this.pending ? n : n + 1);
+    const commits = this.pending ? [this.pending, ...page.commits] : page.commits;
+    for (let i = 0; i + 1 < commits.length; i++) {
+      const c = commits[i];
+      const next = commits[i + 1].hash;
+      if (c.parents.length > 1 && c.parents.slice(1).includes(next)) {
+        for (const parent of c.parents) if (parent !== next) this.resume.add(parent);
+        this.connect(c.hash, next);
+      } else if (this.resume.has(next)) {
+        this.connect(c.hash, next);
+      }
+      this.resume.delete(next);
+    }
+    this.pending = !page.done || commits.length > n ? commits.pop() : undefined;
+    return { commits, done: page.done && !this.pending };
+  }
+
+  dispose() { this.source.dispose(); }
 }
 
 /**
@@ -93,7 +123,9 @@ export class LogModel {
   private deferred: string[] = [];
   hiddenCount = 0;
 
-  constructor(private repos: Repository[]) {}
+  private readonly displayParents = new Map<string, string[]>();
+
+  constructor(private repos: Repository[], private readonly storage?: string) {}
 
   /** Bumped by every reset; rows sent to the webview carry it so stale rows are dropped. */
   get generation() {
@@ -129,6 +161,7 @@ export class LogModel {
     this.loading = undefined;
     this.rows = [];
     this.index.clear();
+    this.displayParents.clear();
     this.done = false;
     this.error = undefined;
     this.layout = new GraphLayout();
@@ -171,7 +204,15 @@ export class LogModel {
       this.done = true;
       return;
     }
-    const sources = plans.map(({ repo, filters }) => new LogStream(repo.root, logArgs(filters, options)));
+    const sources = plans.map(({ repo, filters }) => {
+      const args = logArgs(filters, options);
+      const indexable = !isStructureBroken(filters) && !filters.paths.length && !filters.lines && !filters.branches.length && !repo.info.shallow;
+      const source = this.storage && indexable ? new IndexedLog(this.storage, repo, args) : new LogStream(repo.root, args);
+      if (options.sort !== 'linearize' || this.graphMode !== 'full' || options.firstParent || options.noMerges) return source;
+      return new LinearizedLog(source, (hash, parent) => {
+        if (gen === this.generationValue) this.displayParents.set(this.key(hash, repo.root), [this.key(parent, repo.root)]);
+      });
+    });
     this.stream = sources.length === 1 ? sources[0] : new MergedStream(sources);
     if (hits.length) this.append(hits);
     await this.ensure(PAGE);
@@ -331,7 +372,7 @@ export class LogModel {
     this.index.set(c.hash, -2);
     this.hiddenCount++;
     this.reach(c);
-    this.layout.collapse(c.hash, c.parents[0]);
+    this.layout.collapse(c.hash, this.displayParents.get(c.hash)?.[0] ?? c.parents[0]);
   }
 
   private flushLinear() {
@@ -346,7 +387,7 @@ export class LogModel {
     const inHead = this.headReach.has(c.hash);
     this.reach(c);
     const commit = logRoot(c.hash) ? { ...c, hash: logHash(c.hash), parents: c.parents.map(logHash) } : c;
-    this.rows.push({ commit, graph: this.layout.add(c.hash, parents), inHead });
+    this.rows.push({ commit, graph: this.layout.add(c.hash, this.displayParents.get(c.hash) ?? parents), inHead });
   }
 
   indexOf(hash: string): number {

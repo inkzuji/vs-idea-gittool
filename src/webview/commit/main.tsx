@@ -3,7 +3,7 @@ import { useEffect, useState } from 'preact/hooks';
 import '../lib/base.css';
 import './commit.css';
 import { boot, call, on, persist, persisted, send } from '../lib/rpc';
-import { ActionButton } from '../lib/components';
+import { ActionButton, Split } from '../lib/components';
 import { t } from '../lib/l10n';
 import { CommitViewState } from '../../shared/commitProtocol';
 import { BranchesTab } from './branchesTab';
@@ -33,7 +33,8 @@ function App() {
     });
   }, []);
   const hasStashes = state.stashes.length > 0;
-  const current: TabId = tab === 'stash' && !hasStashes ? 'commit' : tab;
+  const combined = state.settings.combineStashes;
+  const current: TabId = tab === 'stash' && combined ? 'shelf' : tab === 'stash' && !hasStashes ? 'commit' : tab;
   const select = (id: TabId) => {
     setTab(id);
     persist('tab', id);
@@ -45,9 +46,9 @@ function App() {
           {t('Commit')}
         </span>
         <span class={`tw-tab ${current === 'shelf' ? 'selected' : ''}`} onClick={() => select('shelf')}>
-          {t('Shelf')}
+          {combined ? t('Stashes and Shelves') : t('Shelf')}
         </span>
-        {hasStashes && (
+        {hasStashes && !combined && (
           <span class={`tw-tab ${current === 'stash' ? 'selected' : ''}`} onClick={() => select('stash')}>
             {t('Stash')}
           </span>
@@ -77,6 +78,8 @@ function App() {
             { label: t('Enable Staging Area'), checked: state.settings.stagingArea, action: () => send('setSettings', { stagingArea: !state.settings.stagingArea }) },
             { separator: true },
             // IntelliJ: the gear menu of the commit message area → the commit checks before committing.
+            { label: t('Combine Stashes and Shelves'), checked: combined, action: () => send('setSettings', { combineStashes: !combined }) },
+            { label: t('Change Shelf Location…'), action: () => send('shelfLocation') },
             { label: t('Commit Checks…'), action: () => send('configureCommitChecks') },
             { separator: true },
             { label: t('Show Git Console'), action: () => send('gitCommand', { command: 'ideagittool.showConsole' }) },
@@ -89,7 +92,12 @@ function App() {
       </div>
       {current === 'shelf' && (
         <div class="tab-body">
-          <ShelfTab state={state} />
+          {combined && hasStashes ? (
+            <Split vertical persistKey="combined-stashes" initial={220} min={80}>
+              <div class="tab-body"><strong>{t('Shelf')}</strong><ShelfTab state={state} /></div>
+              <div class="tab-body"><strong>{t('Stash')}</strong><StashTab state={state} /></div>
+            </Split>
+          ) : <ShelfTab state={state} />}
         </div>
       )}
       {current === 'stash' && (

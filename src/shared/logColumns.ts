@@ -1,7 +1,7 @@
 /** Columns of the commit table that can be reordered (IntelliJ VcsLogColumnsOrder). The root color strip is not one of them. */
-export type LogColumn = 'subject' | 'author' | 'date' | 'hash' | 'signature';
+export type LogColumn = 'subject' | 'author' | 'date' | 'hash' | 'signature' | 'checks';
 
-export const DEFAULT_COLUMN_ORDER: readonly LogColumn[] = ['subject', 'author', 'date', 'hash', 'signature'];
+export const DEFAULT_COLUMN_ORDER: readonly LogColumn[] = ['subject', 'author', 'date', 'hash', 'signature', 'checks'];
 
 /** A saved order with unknown and duplicate entries dropped and missing columns appended in default order. */
 export function normalizeColumnOrder(order: unknown): LogColumn[] {

@@ -6,6 +6,7 @@ export type BranchOperation = 'none' | 'merge' | 'rebase' | 'cherry-pick' | 'rev
 
 /** One entry of an action list (top actions or a ref submenu). */
 export interface ActionItem {
+  disabled?: boolean;
   label: string;
   /** Icon path under media/icons, e.g. "vcs/push". */
   icon?: string;
@@ -17,6 +18,7 @@ export interface ActionItem {
 }
 
 export interface BranchRef {
+  deleteDisabled?: boolean;
   /** Short name: master, origin/master, v1.0. */
   name: string;
   fullName: string;

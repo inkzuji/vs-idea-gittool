@@ -28,7 +28,7 @@ const OPERATION_NAMES: Record<string, [string, string]> = {
 
 // ------------------------------------------------------------------ Git Checkout Problem (GitSmartOperationDialog)
 
-registerDialog<{ operation: string; files: string[]; untracked: boolean }>('ops.smartOperation', ({ props, submit, cancel }) => {
+registerDialog<{ operation: string; files: string[]; untracked: boolean; method: 'shelve' | 'stash' }>('ops.smartOperation', ({ props, submit, cancel }) => {
   const [Op, op] = OPERATION_NAMES[props.operation] ?? [cap(props.operation), props.operation];
   return (
     <DialogFrame
@@ -42,7 +42,7 @@ registerDialog<{ operation: string; files: string[]; untracked: boolean }>('ops.
           <Button onClick={() => submit({ button: 'force' })} tip={t('{0} and overwrite local changes', Op)}>
             {t('Force {0}', Op)}
           </Button>
-          <Button primary onClick={() => submit({ button: 'smart' })} tip={t('Stash local changes, {0}, unstash', op)}>
+          <Button primary onClick={() => submit({ button: 'smart' })} tip={props.method === 'shelve' ? t('Shelve local changes, {0}, unshelve', op) : t('Stash local changes, {0}, unstash', op)}>
             {t('Smart {0}', Op)}
           </Button>
         </>
@@ -55,7 +55,7 @@ registerDialog<{ operation: string; files: string[]; untracked: boolean }>('ops.
           t('Your local changes to the following files would be overwritten by {0}.', op)
         )}
         <br />
-        {t('IdeaGitTool can stash the changes, {0} and unstash them after that.', op)}
+        {props.method === 'shelve' ? t('IdeaGitTool can shelve the changes, {0} and unshelve them after that.', op) : t('IdeaGitTool can stash the changes, {0} and unstash them after that.', op)}
       </div>
       <div class="panel-box file-list">
         {props.files.map(f => (
@@ -312,21 +312,22 @@ registerDialog<{ title: string; message: string; okLabel?: string; commits?: { h
 
 // ------------------------------------------------------------------ Push Rejected (GitRejectedPushUpdateDialog)
 
-registerDialog<{ branch: string; hasMerges?: boolean }>('ops.pushRejected', ({ props, submit, cancel }) => {
+registerDialog<{ branch: string; hasMerges?: boolean; multi?: boolean }>('ops.pushRejected', ({ props, submit, cancel }) => {
   const [remember, setRemember] = useState(false);
+  const [all, setAll] = useState(false);
   return (
     <DialogFrame
       title={t('Push Rejected')}
       width={520}
       onCancel={cancel}
-      onOk={() => submit({ button: props.hasMerges ? 'merge' : 'rebase', remember })}
+      onOk={() => submit({ button: props.hasMerges ? 'merge' : 'rebase', remember, all })}
       buttons={
         <>
           <Button onClick={cancel}>{t('Cancel')}</Button>
-          <Button primary={!!props.hasMerges} onClick={() => submit({ button: 'merge', remember })}>
+          <Button primary={!!props.hasMerges} onClick={() => submit({ button: 'merge', remember, all })}>
             {t('Merge')}
           </Button>
-          <Button primary={!props.hasMerges} onClick={() => submit({ button: 'rebase', remember })}>
+          <Button primary={!props.hasMerges} onClick={() => submit({ button: 'rebase', remember, all })}>
             {props.hasMerges ? t('Rebase Anyway') : t('Rebase')}
           </Button>
         </>
@@ -347,6 +348,7 @@ registerDialog<{ branch: string; hasMerges?: boolean }>('ops.pushRejected', ({ p
           )}
         </div>
       </div>
+      {props.multi && <Checkbox checked={all} onChange={setAll} label={t('Update all repositories')} />}
       <Checkbox checked={remember} onChange={setRemember} label={t('Remember the update method and update silently in the future')} />
     </DialogFrame>
   );
@@ -440,41 +442,42 @@ registerDialog<{ path: string; count: number }>('ops.createPatch', ({ props, sub
 
 // ------------------------------------------------------------------ Branch Was Not Fully Merged
 
-registerDialog<{ branch: string; base: string; commits: { hash: string; subject: string; author: string; date: number }[] }>('ops.notFullyMerged', ({ props, submit, cancel }) => (
-  <DialogFrame
-    title={t('Branch Was Not Fully Merged')}
-    width={620}
-    onCancel={cancel}
-    onOk={() => submit({ button: 'delete' })}
-    buttons={
-      <>
-        <Button onClick={cancel}>{t('Cancel')}</Button>
-        <Button primary onClick={() => submit({ button: 'delete' })}>
-          {t('Delete')}
-        </Button>
-      </>
-    }
-  >
-    <div style={{ lineHeight: '20px' }}>
-      {rich(t('The branch {0} was not fully merged to {1}.'), <b>{props.branch}</b>, <b>{props.base}</b>)}
-      <br />
-      {t('Below is the list of unmerged commits.')}
-    </div>
-    <div class="panel-box file-list" style={{ maxHeight: '260px' }}>
-      {props.commits.map(c => (
-        <div class="tree-row" key={c.hash}>
-          <span class="subject" style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-            {c.subject}
-          </span>
-          <span class="secondary">{c.author}</span>
-          <span class="secondary" style={{ width: '120px', textAlign: 'right' }}>
-            {formatDate(c.date)}
-          </span>
-        </div>
-      ))}
-    </div>
-  </DialogFrame>
-));
+interface DeletedBranch {
+  repository: string;
+  branch: string;
+  base: string;
+  commits: { hash: string; subject: string; author: string; date: number }[];
+}
+
+registerDialog<{ branches: DeletedBranch[] }>('ops.notFullyMerged', ({ props, submit, cancel }) => {
+  const [index, setIndex] = useState(0);
+  const selected = props.branches[index];
+  return (
+    <DialogFrame title={t('Branch Was Not Fully Merged')} width={680} onCancel={cancel} onOk={cancel}
+      buttons={<>
+        <Button onClick={() => submit({ index })}>{t('Restore')}</Button>
+        <Button primary onClick={cancel}>{t('Cancel')}</Button>
+      </>}>
+      {props.branches.length > 1 && (
+        <select class="combo" value={index} onChange={e => setIndex(Number(e.currentTarget.value))}>
+          {props.branches.map((b, i) => <option value={i}>{b.repository} · {b.branch}</option>)}
+        </select>
+      )}
+      <div>{rich(t('The branch {0} was not fully merged to {1}.'), <b>{selected.branch}</b>, <b>{selected.base}</b>)}</div>
+      <div>{t('Below is the list of unmerged commits.')}</div>
+      <div class="panel-box file-list" style={{ maxHeight: '300px', overflowY: 'auto' }}>
+        {selected.commits.map(c => (
+          <div class="tree-row" key={c.hash}>
+            <span class="subject" title={c.subject} style={{ flex: 1, overflow: 'hidden', textOverflow: 'ellipsis' }}>{c.subject}</span>
+            <span class="secondary">{c.author}</span>
+            <span class="secondary">{formatDate(c.date)}</span>
+            <Button onClick={() => call('showDiff', { index, hash: c.hash })}>{t('Show Diff')}</Button>
+          </div>
+        ))}
+      </div>
+    </DialogFrame>
+  );
+});
 
 // ------------------------------------------------------------------ Checkout Tag or Revision
 

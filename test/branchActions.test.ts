@@ -16,6 +16,7 @@ test('shortcuts use IntelliJ symbols on macOS', () => {
 
 test('top actions as in the branches popup', () => {
   assert.deepEqual(labels(topActionModel(['none'], true)), ['Update Project…', 'Commit…', 'Push…', '—', 'New Branch…', 'Checkout Tag or Revision…']);
+  assert.deepEqual(labels(topActionModel(['cherry-pick'], false)).slice(4, 7), ['Abort Cherry-Pick', 'Continue Cherry-Pick', 'Skip Commit']);
   const top = topActionModel(['rebase', 'none'], false);
   assert.deepEqual(labels(top).slice(4, 7), ['Abort Rebase', 'Continue Rebase', 'Skip Commit']);
   assert.equal(top[0].shortcut, 'Ctrl+T');

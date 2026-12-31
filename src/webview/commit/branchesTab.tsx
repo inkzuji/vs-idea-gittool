@@ -174,7 +174,7 @@ export function BranchesTab({ visible, focusToken }: { visible: boolean; focusTo
     const entries: MenuEntry[] = items.map(it =>
       it.separator
         ? { separator: true }
-        : { label: it.label, icon: it.icon, shortcut: it.shortcut, action: () => send('branches.runRef', { ...addr, action: it.action }) },
+        : { label: it.label, disabled: it.disabled, icon: it.icon, shortcut: it.shortcut, action: () => send('branches.runRef', { ...addr, action: it.action }) },
     );
     showMenu(entries, anchor, { title: addr.targets ? targetLabels.join(' / ') : undefined, onClose: () => listRef.current?.focus() });
   };
@@ -209,7 +209,7 @@ export function BranchesTab({ visible, focusToken }: { visible: boolean; focusTo
     // current branch); while the search field has the key, it edits the query.
     if (
       e.target !== searchRef.current &&
-      r?.kind === 'branch' && !r.ref.current &&
+      r?.kind === 'branch' && !r.ref.current && !r.ref.deleteDisabled &&
       (e.key === 'Delete' || (isMac && e.key === 'Backspace')) && !e.ctrlKey && !e.metaKey && !e.altKey && !e.shiftKey
     ) {
       send('branches.runRef', { ...address(r), action: r.ref.type === 'tag' ? 'ideagittool.tag.delete' : 'ideagittool.branch.delete' });

@@ -5,7 +5,7 @@ import { formatHint, shortcutKey } from '../lib/keys';
 import { t } from '../lib/l10n';
 import { anchorBelow, MenuEntry, showMenu, showPopup } from '../lib/menu';
 import { boot, call, on, persist, persisted, send } from '../lib/rpc';
-import { changeKey, CommitOptionsState, CommitViewState } from '../../shared/commitProtocol';
+import { CommitOptionsState, CommitViewState } from '../../shared/commitProtocol';
 
 interface AmendCandidate {
   hash: string;
@@ -25,10 +25,19 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
   const [amendTarget, setAmendTarget] = useState<AmendCandidate | undefined>();
   const [error, setError] = useState<string | undefined>();
   const [busy, setBusy] = useState(false);
+  const target = state.fixup;
+  const commitAll = !!state.commitAllWhenEmpty && !amend && !target && !state.staged.length && !included.size && !state.conflicts.length && state.changelists.some(l => l.files.length);
+  const [squashMessage, setSquashMessage] = useState('');
+  useEffect(() => {
+    setSquashMessage('');
+    setError(undefined);
+  }, [target?.hash, target?.squash]);
   const [aiBusy, setAiBusy] = useState(false);
   // Guards against a second commit before `busy` re-renders, e.g. Ctrl+Alt+K handled here and by the keybinding.
   const committing = useRef(false);
   const draftBeforeAmend = useRef('');
+  const amendHeads = useRef<CommitViewState['repos']>([]);
+  const messageRoot = useRef<string>();
   const textRef = useRef<HTMLTextAreaElement>(null);
   const saveTimer = useRef<number>();
   // The AI events are subscribed once, so they read the message through a ref instead of a stale closure.
@@ -54,7 +63,7 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
       }),
     [],
   );
-  useEffect(() => on('commitAndPush', () => doCommit(true)), [message, amend, amendTarget, included]);
+  useEffect(() => on('commitAndPush', () => doCommit(true)), [message, amend, amendTarget, included, target, commitAll, state.changelists]);
   useEffect(
     () =>
       on('aiStart', () => {
@@ -90,8 +99,10 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
       if (!amend) draftBeforeAmend.current = message;
       setAmend(true);
       setAmendTarget(target);
+      amendHeads.current = state.repos;
       // "last commit" is HEAD of the repository the checked files belong to.
-      const root = target?.root ?? rootOfIncluded(state, included);
+      const root = target?.root ?? rootOfIncluded(state, included) ?? state.repos[0]?.root;
+      messageRoot.current = root;
       const msg = await call<string>('amendMessage', { root, hash: target?.hash });
       updateMessage(msg);
     } else {
@@ -102,12 +113,19 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
   };
 
   const doCommit = async (push: boolean) => {
-    if (committing.current || aiBusyRef.current) return;
+    if (committing.current || aiBusyRef.current || (target && push)) return;
     committing.current = true;
     setBusy(true);
     try {
-      const r = await call<{ ok: boolean; error?: string }>('commit', { message, amend, amendHash: amendTarget?.hash, amendRoot: amendTarget?.root, staging: state.settings.stagingArea, push, keys: [...included] });
-      if (r.ok) {
+      const amendRoot = amendTarget?.root ?? (amend && !included.size ? messageRoot.current : undefined);
+      const r = await call<{ ok: boolean; error?: string }>('commit', {
+        commitAll, fixupHash: target?.hash, message: target ? squashMessage : message,
+        amend: !target && amend, amendHash: amendTarget?.hash, amendRoot,
+        expectedHeads: amend ? Object.fromEntries(amendHeads.current.map(r => [r.root, r.headHash])) : undefined,
+        staging: state.settings.stagingArea, push,
+        keys: commitAll ? state.changelists.flatMap(list => list.files) : [...included],
+      });
+      if (r.ok && !target) {
         setAmend(false);
         setAmendTarget(undefined);
         draftBeforeAmend.current = '';
@@ -170,9 +188,26 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
     }
   };
 
+  if (target) {
+    const label = target.squash ? t('Squash Into…') : t('Fixup…');
+    return (
+      <div class="commit-panel">
+        <div class="amend-row" title={target.root}>{label} {target.hash.slice(0, 8)} · {target.subject}</div>
+        {target.squash && <div class="message-box">
+          <textarea class="text-area" value={squashMessage} placeholder={t('Commit Message')} onInput={e => setSquashMessage(e.currentTarget.value)} />
+        </div>}
+        {error && <div class="message-error">{error}</div>}
+        <div class="commit-buttons">
+          <Button disabled={busy || !included.size} onClick={() => doCommit(false)}>{label}</Button>
+          <Button disabled={busy} onClick={() => send('cancelFixup')}>{t('Cancel')}</Button>
+        </div>
+      </div>
+    );
+  }
+
   const merging = state.repos.some(r => r.operation === 'merge');
-  const commitLabel = amend ? t('Amend Commit') : t('Commit');
-  const commitAndPushLabel = amend ? t('Amend Commit and Push…') : t('Commit and Push…');
+  const commitLabel = amend ? t('Amend Commit') : commitAll ? t('Commit All') : t('Commit');
+  const commitAndPushLabel = amend ? t('Amend Commit and Push…') : commitAll ? t('Commit All and Push…') : t('Commit and Push…');
   const amendLabel = amendTarget ? amendTarget.subject : t('last commit');
   const emptyRepo = state.repos.length > 0 && state.repos.every(r => !r.headHash);
 
@@ -230,11 +265,9 @@ export function CommitPanel({ state, included, commitTrigger, visible }: { state
 
 /** The repository of the first checked file (split rows end with the changelist id). */
 function rootOfIncluded(state: CommitViewState, included: Set<string>) {
-  const all = state.changelists.flatMap(l => l.changes);
-  for (const k of included) {
-    const key = k.slice(0, k.lastIndexOf('\0')) === k ? k : k.slice(0, k.lastIndexOf('\0'));
-    const c = all.find(x => changeKey(x) === key);
-    if (c) return c.root;
+  for (const key of included) {
+    const root = key.split('\0', 1)[0];
+    if (state.repos.some(repo => repo.root === root)) return root;
   }
   return undefined;
 }
@@ -265,6 +298,7 @@ function OptionsPopup({ options, close }: { options: CommitOptionsState; close: 
       </div>
       <Checkbox checked={o.signOff} onChange={v => update({ signOff: v })} label={t('Sign-off commit')} tip={t('Adds the following line at the end of the commit message:\nSigned-off by: {0}', defaultAuthor)} />
       <Checkbox checked={o.extraMoveCommit} onChange={v => update({ extraMoveCommit: v })} label={t('Create extra commit with file movements')} />
+      <Button onClick={() => (send('configureSigning'), close())}>{t('Configure GPG Key…')}</Button>
       {/* IntelliJ: the gear menu → "Commit Checks…" of the Before Commit group. */}
       <div class="section">{t('Before Commit')}</div>
       <div class="row">

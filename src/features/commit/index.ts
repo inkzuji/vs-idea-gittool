@@ -72,8 +72,12 @@ export function register(ctx: Ctx) {
       const changes = changesFor(uri, uris);
       if (changes.length) return view.commitFiles(changes.map(changeKey));
     }
-    await view.reveal('commit');
-    view.post('focusMessage');
+    await view.openCommit();
+  });
+  ctx.command('ideagittool.editLineChange', async (arg?: { uri?: vscode.Uri; lineNumber?: number }) => {
+    const editor = vscode.window.activeTextEditor;
+    const uri = arg?.uri ?? editor?.document.uri;
+    if (uri?.scheme === 'file') await view.editLineChange(uri, arg?.lineNumber ? arg.lineNumber - 1 : editor?.selection.active.line ?? 0);
   });
   ctx.command('ideagittool.commitAndPush', async () => {
     await view.reveal('commit');
@@ -134,7 +138,7 @@ export function register(ctx: Ctx) {
   // Swallows shortcuts that the Commit view handles itself, so that VS Code does not run its own
   // command for them too (Ctrl+Shift+H would open Replace in Files).
   ctx.command('ideagittool.noop', () => undefined);
-  // Toolbar: shelve the included changes. API for Update Project: {root, name} shelves all local changes
+  // Toolbar: shelve the included changes. API for Update Project: {root, name} shelves tracked changes
   // of the repository and returns the shelf id (undefined when there is nothing to shelve).
   ctx.command('ideagittool.shelveSilently', (arg?: unknown) => {
     if (arg && typeof arg === 'object' && 'root' in arg && typeof (arg as { root: unknown }).root === 'string') {
@@ -226,7 +230,10 @@ export function register(ctx: Ctx) {
     if (res.message.trim()) args.push('-m', res.message.trim());
     if (res.keepIndex) args.push('--keep-index');
     if (res.includeUntracked) args.push('--include-untracked');
+    const files = [...repo.status.changes, ...(res.includeUntracked ? repo.status.unversioned : [])];
+    const recorded = ctx.captureHistory?.(files.map(c => repo.absPath(c.path)));
     await withProgress(translate("Stashing changes from '{0}'…", repo.name), () => repo.batch(() => repo.exec(args)), { location: 'window' });
+    recorded?.();
   });
 
   ctx.command('ideagittool.unstash', async (a?: { root?: string; ref?: string }) => {

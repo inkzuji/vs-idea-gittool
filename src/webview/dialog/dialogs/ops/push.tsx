@@ -15,6 +15,7 @@ export interface PushCommit {
   body?: string;
   author: string;
   authorEmail?: string;
+  otherAuthor?: boolean;
   date: number;
 }
 
@@ -34,6 +35,7 @@ export interface PushRepo {
   checked: boolean;
   /** Reason the repository cannot be pushed (empty repository, detached HEAD without target). */
   problem?: string;
+  needsRemote: boolean;
   forceProblem?: string;
   loading?: boolean;
 }
@@ -47,7 +49,10 @@ export interface PushProps {
 
 registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
   const [repos, setRepos] = useState<PushRepo[]>(props.repos);
-  const [selected, setSelected] = useState<string>(() => (props.repos[0]?.commits[0] ? `${props.repos[0].root}|${props.repos[0].commits[0].hash}` : props.repos[0]?.root ?? ''));
+  const [selected, setSelected] = useState<string>(() => {
+    const repo = props.repos.find(r => r.checked) ?? props.repos[0];
+    return repo?.commits[0] ? repo.root + '|' + repo.commits[0].hash : repo?.root ?? '';
+  });
   const [multiSel, setMultiSel] = useState<Set<string>>(new Set([selected]));
   const [editing, setEditing] = useState<{ root: string; what: 'remote' | 'target' } | null>(null);
   const [pushTags, setPushTags] = useState(props.tagsMode !== 'none');
@@ -57,6 +62,7 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
   const [loadingChanges, setLoadingChanges] = useState(false);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [fileSel, setFileSel] = useState<Set<string>>(new Set());
+  const [failedTargets, setFailedTargets] = useState(new Set<string>());
   const [error, setError] = useState<string>();
   const [busy, setBusy] = useState(false);
   const leftRef = useRef<HTMLDivElement>(null);
@@ -73,18 +79,21 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
   }, [repos]);
 
   const selectedCommits = rows.filter(r => r.commit && multiSel.has(r.key));
-  const selectedRepoRows = rows.filter(r => !r.commit && multiSel.has(r.key));
 
   useEffect(() => {
     const byRoot = new Map<string, string[]>();
-    const add = (root: string, hash: string) => byRoot.set(root, [...(byRoot.get(root) ?? []), hash]);
-    for (const r of selectedCommits) add(r.repo.root, r.commit!.hash);
-    for (const r of selectedRepoRows) for (const c of r.repo.commits) add(r.repo.root, c.hash);
+    for (const repo of repos) {
+      const whole = multiSel.has(repo.root);
+      const hashes = repo.commits.filter(c => whole || multiSel.has(repo.root + '|' + c.hash)).map(c => c.hash);
+      if (hashes.length) byRoot.set(repo.root, hashes);
+    }
     if (byRoot.size === 0) {
+      setLoadingChanges(false);
       setChanges([]);
       return;
     }
     let stale = false;
+    setChanges([]);
     setLoadingChanges(true);
     Promise.all([...byRoot].map(([root, hashes]) => call<Change[]>('commitChanges', { root, hashes })))
       .then(res => {
@@ -96,6 +105,7 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
         walkTree(nodes, n => n.children && exp.add(n.key));
         setExpanded(exp);
       })
+      .catch(e => { if (!stale) setError(String(e)); })
       .finally(() => !stale && setLoadingChanges(false));
     return () => {
       stale = true;
@@ -113,22 +123,47 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
     setError(undefined);
     try {
       const res = await call<{ commits: PushCommit[]; isNew: boolean; forceProblem?: string }>('commits', { root: r.root, remote, target });
+      setFailedTargets(old => {
+        const next = new Set(old);
+        next.delete(r.root);
+        return next;
+      });
       update(r.root, { remote, target, commits: res.commits, isNew: res.isNew, forceProblem: res.forceProblem, loading: false });
     } catch (e) {
       update(r.root, { loading: false });
+      setFailedTargets(old => new Set([...old, r.root]));
       setError(String(e));
     }
   };
 
-  const totalCommits = repos.filter(r => r.checked || !multi).reduce((s, r) => s + r.commits.length, 0);
-  const forceProblem = repos.find(r => (r.checked || !multi) && !r.problem && r.forceProblem)?.forceProblem;
-  const canPush = !editing && !repos.some(r => r.loading) && repos.some(r => (r.checked || !multi) && !r.problem && (r.commits.length > 0 || r.isNew || pushTags));
+  const editTargets = async () => {
+    const target = (await call<string | undefined>('editTargets'))?.trim();
+    if (!target) return;
+    await Promise.all(repos.filter(r => !r.problem && !r.needsRemote && r.target !== target).map(r => changeTarget(r, r.remote, target)));
+  };
+  const defineRemote = async (root: string) => {
+    update(root, { loading: true });
+    try {
+      const item = await call<PushRepo | undefined>('defineRemote', { root });
+      if (item) update(root, { ...item, checked: true });
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      update(root, { loading: false });
+    }
+  };
+
+  const targets = repos.filter(r => (r.checked || !multi) && !r.problem && !r.needsRemote);
+  const totalCommits = targets.reduce((s, r) => s + r.commits.length, 0);
+  const forceProblem = targets.find(r => r.forceProblem)?.forceProblem;
+  const canPush = !editing && !repos.some(r => r.loading || (r.checked && failedTargets.has(r.root)))
+    && targets.some(r => r.commits.length > 0 || r.isNew || pushTags);
 
   const doPush = async (force?: 'lease') => {
     if (busy || !canPush || (force && forceProblem)) return;
     setBusy(true);
     const err = await submit({
-      repos: repos.filter(r => (r.checked || !multi) && !r.problem).map(r => ({ root: r.root, remote: r.remote, target: r.target, source: r.source, setUpstream: !r.hasUpstream, isNew: r.isNew, count: r.commits.length })),
+      repos: targets.map(r => ({ root: r.root, remote: r.remote, target: r.target, source: r.source, setUpstream: !r.hasUpstream, isNew: r.isNew, count: r.commits.length })),
       force,
       tags: pushTags ? tagsMode : 'none',
       runHooks,
@@ -177,6 +212,7 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
       }
       buttons={
         <>
+          {multi && <Button disabled={busy || repos.some(r => r.loading)} onClick={editTargets}>{t('Edit All Targets')}</Button>}
           <Button onClick={cancel}>{t('Cancel')}</Button>
           {!forceProblem ? (
             <SplitButton
@@ -226,13 +262,15 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
                   <span class="push-target" style={{ fontWeight: 'normal' }}>
                     <span>{r.source}</span>
                     <span class="secondary">&nbsp;→&nbsp;</span>
-                    {r.problem ? (
+                    {r.needsRemote ? (
+                      <Button disabled={r.loading} onClick={() => defineRemote(r.root)}>{t('Define remote')}</Button>
+                    ) : r.problem ? (
                       <span class="error-text">{r.problem}</span>
                     ) : editing?.root === r.root && editing.what === 'target' ? (
                       <TargetEditor
                         initial={r.target}
                         options={r.remoteBranches[r.remote] ?? []}
-                        onDone={v => (v && v !== r.target ? changeTarget(r, r.remote, v) : setEditing(null))}
+                        onDone={v => (v && (v !== r.target || failedTargets.has(r.root)) ? changeTarget(r, r.remote, v) : setEditing(null))}
                       />
                     ) : (
                       <>
@@ -253,6 +291,7 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
                         <span class="editable" onMouseDown={e => e.stopPropagation()} onClick={() => setEditing({ root: r.root, what: 'target' })}>
                           {r.target}
                         </span>
+                        {failedTargets.has(r.root) && <span class="error-text">{t('The push target has changed. Review the commits again.')}</span>}
                         {r.loading && <span class="secondary">{t('Loading…')}</span>}
                         {r.forceProblem && <span class="push-tag" data-tip={r.forceProblem}>{t('Protected')}</span>}
                         {r.isNew && <span class="push-tag" style={{ marginLeft: '6px' }}>{r.hasUpstream ? t('New') : t('New & Upstream')}</span>}
@@ -267,7 +306,7 @@ registerDialog<PushProps>('ops.push', ({ props, submit, cancel }) => {
               <div key={row.key} class={`push-row ${sel ? 'selected' : ''}`} style={{ paddingLeft: '22px' }} onMouseDown={e => select(row.key, e)} data-tip={`${c.hash.slice(0, 8)} ${c.author} ${formatDate(c.date)}\n\n${c.body ?? c.subject}`}>
                 <Icon name="vcs/commit" />
                 <span class="subject">{c.subject}</span>
-                <span class="meta">{c.author}</span>
+                <span class="meta">{c.otherAuthor && '* '}{c.author}</span>
                 <span class="meta" style={{ width: '110px', textAlign: 'right' }}>
                   {formatDate(c.date)}
                 </span>

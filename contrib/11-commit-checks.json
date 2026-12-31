@@ -1,6 +1,54 @@
 {
   "configuration": {
     "properties": {
+      "ideagittool.commit.warnDetached": {
+        "type": "boolean",
+        "default": true,
+        "description": "Warn before committing in detached HEAD or during rebase."
+      },
+      "ideagittool.cherryPick.addSource": {
+        "type": "boolean",
+        "default": true,
+        "description": "Append the source hash when cherry-picking commits published on protected branches."
+      },
+      "ideagittool.commit.checks.rearrange": {
+        "type": "boolean",
+        "default": false,
+        "description": "Request file-local source.rearrange actions from installed language providers.",
+        "restricted": true
+      },
+      "ideagittool.commit.checks.cleanup": {
+        "type": "boolean",
+        "default": false,
+        "description": "Apply file-local source.fixAll edits before committing.",
+        "restricted": true
+      },
+      "ideagittool.commit.checks.copyright": {
+        "type": "boolean",
+        "default": false,
+        "description": "Apply source.updateCopyright actions from installed providers to selected files.",
+        "restricted": true
+      },
+      "ideagittool.commit.checks.dependencies": {
+        "type": "boolean",
+        "default": false,
+        "description": "Inspect dependency diagnostics for selected npm and Python manifests."
+      },
+      "ideagittool.commit.checks.todoPattern": {
+        "type": "string",
+        "default": "\\bTODO\\b.*",
+        "description": "Case-insensitive regular expression for new TODO comments."
+      },
+      "ideagittool.commit.checks.severity": {
+        "type": "string",
+        "default": "error",
+        "description": "Minimum severity for code analysis diagnostics.",
+        "enum": [
+          "error",
+          "warning",
+          "information"
+        ]
+      },
       "ideagittool.commit.checks.reformat": {
         "type": "boolean",
         "default": false,

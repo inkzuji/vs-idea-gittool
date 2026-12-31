@@ -23,8 +23,9 @@ function setFilter(patch: Partial<LogFiltersDto>) {
 }
 
 /** One filter component: "Branch", or "Branch: master ×" when set (VcsLogPopupComponent). */
-function FilterChip({ name, value, onOpen, onClear, tip }: { name: string; value?: string; onOpen: (el: HTMLElement) => void; onClear: () => void; tip: string }) {
+function FilterChip({ name, value, onOpen, onClear, tip, disabled }: { disabled?: boolean; name: string; value?: string; onOpen: (el: HTMLElement) => void; onClear: () => void; tip: string }) {
   const ref = useRef<HTMLSpanElement>(null);
+  if (disabled) return <span class="filter-chip" aria-disabled="true" style={{ opacity: 0.55, cursor: 'default' }} data-tip={t('This filter is fixed by the Git log command.')}>{name}</span>;
   return (
     <span class={`filter-chip ${value ? 'active' : ''}`} ref={ref} data-tip={tip} onClick={() => onOpen(ref.current!)}>
       {value ? (
@@ -268,6 +269,7 @@ export function FilterBar({ onGoTo }: { onGoTo: () => void }) {
         <SearchField />
         <FilterChip
           name={t('Branch')}
+          disabled={s.commandScope?.fixedBranches}
           tip={t('Filter by Branch')}
           value={f.branches.length ? f.branches.join(', ') : undefined}
           onOpen={el => showMenu(branchMenu(), anchorBelow(el))}
@@ -276,7 +278,7 @@ export function FilterBar({ onGoTo }: { onGoTo: () => void }) {
         {!history && <FilterChip name={t('User')} tip={t('Filter by User')} value={f.users.length ? f.users.join(', ') : undefined} onOpen={async el => showMenu(await userMenu(), anchorBelow(el))} onClear={() => setFilter({ users: [] })} />}
         {!history && <FilterChip name={t('Date')} tip={t('Filter by Date')} value={dateText(f)} onOpen={el => showMenu(dateMenu(), anchorBelow(el))} onClear={() => setFilter({ since: undefined, until: undefined })} />}
         {!history && (
-          <FilterChip name={t('Paths')} tip={t('Filter by Paths')} value={pathsText(f)} onOpen={el => showMenu(pathsMenu(), anchorBelow(el))} onClear={() => setFilter({ paths: [], roots: [] })} />
+          <FilterChip disabled={s.commandScope?.fixedPaths} name={t('Paths')} tip={t('Filter by Paths')} value={pathsText(f)} onOpen={el => showMenu(pathsMenu(), anchorBelow(el))} onClear={() => setFilter({ paths: [], roots: [] })} />
         )}
         {!history && (
           <span ref={graphRef}>

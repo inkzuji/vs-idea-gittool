@@ -10,8 +10,10 @@ import { Ctx } from '../src/context';
 import { autoFetch, registerAutoFetch } from '../src/features/ops/autoFetch';
 import { reportOutcome } from '../src/features/ops/common';
 import { interactiveRebase, rebaseMergePlan, rebasePlanProblem, resetToRemoteBranch, squashCommits, updateForcePushedBranch, updateRepository, dropCommits, rewordCommit } from '../src/features/ops/engine';
-import { doPush, matchesCurrentUpstream } from '../src/features/ops/remote';
-import { clearUpdateRecords, updateForcePushedBranchCommand, updateInfoCommand, updateInfoRecords, updateProjectCommand, updateRecordText } from '../src/features/ops/update';
+import { addRemoteAndFetch, doPush, matchesCurrentUpstream, pull } from '../src/features/ops/remote';
+import { addCommitsToRemoteBranch } from '../src/features/log/inMemory';
+import { pushChanges } from '../src/features/ops/changes';
+import { incomingCommits, clearUpdateRecords, updateForcePushedBranchCommand, updateInfoCommand, updateInfoRecords, updateProjectCommand, updateRecordText } from '../src/features/ops/update';
 
 // ------------------------------------------------------------------ vscode stand-ins (the stub has no progress / messages / quick pick)
 
@@ -197,10 +199,40 @@ test('push rejected: the current branch pushed to its own upstream is updated an
   const repo = await open(a);
   config['push.autoUpdateOnRejected'] = 'rebase';
   const ctx = fakeCtx(repo);
+  const before = repo.info.headHash;
+  const upstreamTip = sh(b, 'git rev-parse HEAD').trim();
   const ok = await doPush(ctx, repo, { remote: 'origin', source: 'master', target: 'master', expectedTip: sh(a, 'git rev-parse origin/master').trim() }, false);
   assert.equal(ok, true, JSON.stringify(messages));
   assert.deepEqual(subjects(a), ['local', 'remote', 'base']);
   assert.equal(sh(a, 'git rev-parse origin/master').trim(), sh(a, 'git rev-parse HEAD').trim(), 'the retry pushed master');
+  const [record] = updateInfoRecords();
+  assert.equal(record?.result, 'updated');
+  assert.equal(record.before, before);
+  assert.equal(record.upstreamTip, upstreamTip);
+  assert.equal(record.after, sh(a, 'git rev-parse HEAD').trim());
+  assert.equal(record.commits, 1);
+  assert.deepEqual((await incomingCommits(repo, record)).map(c => c.subject), ['remote']);
+  repo.dispose();
+});
+
+test('Update Info replaces the previous Pull when the second Pull introduces no commits', async t => {
+  resetMessages();
+  const { a, b } = remoteSetup();
+  const repo = await open(a);
+  t.after(() => repo.dispose());
+  config['update.showInfo'] = false;
+  sh(b, 'echo remote > remote.txt && git add -A && git commit -qm incoming && git push -q');
+  await pull(repo, 'origin', 'master', []);
+  const [first] = updateInfoRecords();
+  assert.deepEqual((await incomingCommits(repo, first)).map(c => c.subject), ['incoming']);
+  await pull(repo, 'origin', 'master', []);
+  const [second] = updateInfoRecords();
+  assert.equal(second.result, 'updated');
+  assert.equal(second.commits, 0);
+  assert.equal(second.before, first.after);
+  assert.equal(second.upstreamTip, first.after);
+  assert.equal(second.after, first.after);
+  assert.deepEqual(await incomingCommits(repo, second), []);
 });
 
 test('push rejected: "push up to here" is never auto-updated', async () => {
@@ -512,4 +544,82 @@ test('Update Project opens Update Info for every updated repository (setting on)
   assert.equal(rec.commits, 1);
   assert.equal(rec.before, sh(a, 'git rev-parse HEAD~1').trim());
   assert.equal(rec.after, sh(a, 'git rev-parse HEAD').trim());
+});
+
+test('selected push fetches a diverged tip and never retries a stale preview by updating HEAD', async t => {
+  resetMessages();
+  const { a, b, bare } = remoteSetup();
+  sh(a, 'echo local > local.txt && git add -A && git commit -qm local');
+  const repo = await open(a);
+  t.after(() => repo.dispose());
+  const head = sh(a, 'git rev-parse HEAD').trim();
+  sh(b, 'echo remote > remote.txt && git add -A && git commit -qm remote && git push -q');
+  const remote = sh(b, 'git rev-parse HEAD').trim();
+  const prepare = () => addCommitsToRemoteBranch(repo, [head], 'origin', 'master');
+  const tip = await prepare();
+  assert.ok(tip);
+  assert.equal(sh(a, `git rev-parse ${tip}^`).trim(), remote);
+  assert.equal(sh(a, `git show ${tip}:remote.txt`).trim(), 'remote');
+  const send = (source: string) => doPush(fakeCtx(repo), repo, { remote: 'origin', source, target: 'master', upTo: true }, false);
+  sh(b, 'echo next >> remote.txt && git commit -qam next && git push -q');
+  config['push.autoUpdateOnRejected'] = 'rebase';
+  assert.equal(await send(tip), false);
+  assert.equal(sh(bare, 'git rev-parse master'), sh(b, 'git rev-parse HEAD'));
+  assert.equal(await send((await prepare())!), true);
+  assert.deepEqual(subjects(bare), ['local', 'next', 'remote', 'base']);
+  assert.equal(sh(a, 'git rev-parse HEAD').trim(), head);
+});
+
+for (const method of ['merge', 'rebase'] as const) {
+  test(`Update Info uses the fetched snapshot for ${method} after the tracking ref moves`, async t => {
+    resetMessages();
+    const { a, b } = remoteSetup();
+    sh(a, 'echo local > local.txt && git add -A && git commit -qm local');
+    sh(b, 'echo remote > remote.txt && git add -A && git commit -qm remote && git push -q');
+    const repo = await open(a);
+    t.after(() => repo.dispose());
+    config['update.showInfo'] = false;
+    await updateProjectCommand(fakeCtx(repo), { method });
+    const record = updateInfoRecords().find(r => r.root === a)!;
+    assert.equal(record.commits, 1);
+    assert.equal(record.upstreamTip, sh(b, 'git rev-parse HEAD').trim());
+    assert.notEqual(record.after, record.upstreamTip);
+    sh(a, 'git update-ref refs/remotes/origin/master HEAD');
+    const commits = await incomingCommits(repo, record);
+    assert.deepEqual(commits.map(c => c.subject), ['remote']);
+    assert.deepEqual((await pushChanges(repo, commits.map(c => c.hash))).map(c => c.path), ['remote.txt']);
+    if (method === 'merge') {
+      const original = repo.execText.bind(repo);
+      t.mock.method(repo, 'execText', (args: string[], opts: object) => {
+        assert.ok(!args.some(a => a.startsWith('--diff-merges')));
+        return original(args, opts);
+      });
+      const root = sh(a, 'git rev-list --max-parents=0 HEAD').trim();
+      assert.deepEqual((await pushChanges(repo, [record.after!])).map(c => c.path), ['remote.txt']);
+      assert.deepEqual((await pushChanges(repo, [root])).map(c => [c.path, c.status]), [['base.txt', 'A']]);
+    }
+  });
+}
+
+test('adding a remote fetches its refs with one full refresh, including after a failed first fetch', async t => {
+  resetMessages();
+  const { a, bare } = remoteSetup();
+  const repo = await open(a);
+  t.after(() => repo.dispose());
+  const refresh = t.mock.method(repo, 'refresh');
+  const exec = repo.exec.bind(repo);
+  let fail = true;
+  t.mock.method(repo, 'exec', (args: string[], opts: object) => {
+    if (args[0] === 'fetch') {
+      assert.ok(repo.remotes.some(r => r.name === 'another'));
+      if (fail) return Promise.resolve({ exitCode: 1, stdout: '', stderr: 'offline' });
+    }
+    return exec(args, opts);
+  });
+  assert.equal((await addRemoteAndFetch(repo, 'another', bare)).ok, false);
+  assert.equal(refresh.mock.callCount(), 1);
+  fail = false;
+  assert.equal((await addRemoteAndFetch(repo, 'another', bare)).ok, true);
+  assert.equal(refresh.mock.callCount(), 2);
+  assert.ok(repo.refs.some(r => r.name === 'another/master'));
 });

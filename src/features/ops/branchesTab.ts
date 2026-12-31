@@ -1,3 +1,4 @@
+import { deletionGuard } from './protection';
 import { repositoryLabel } from '../../shared/repositoryLabel';
 import * as vscode from 'vscode';
 import { translate } from '../../shared/l10n';
@@ -14,8 +15,9 @@ import { fetch } from './engine';
 
 const MAC = process.platform === 'darwin';
 
-function toBranchRef(r: Ref): BranchRef {
+function toBranchRef(r: Ref, deleteDisabled: boolean): BranchRef {
   return {
+    deleteDisabled,
     name: r.name,
     fullName: r.fullName,
     type: r.type as BranchRef['type'],
@@ -49,7 +51,7 @@ export class BranchesTab implements vscode.Disposable {
     });
     ctx.repos.onDidChangeRepository(e => e.refs && this.schedulePush(), null, this.disposables);
     ctx.repos.onDidChangeRepositories(() => this.schedulePush(), null, this.disposables);
-    vscode.workspace.onDidChangeConfiguration(e => e.affectsConfiguration('ideagittool.branches') && this.schedulePush(), null, this.disposables);
+    vscode.workspace.onDidChangeConfiguration(e => (e.affectsConfiguration('ideagittool.branches') || e.affectsConfiguration('ideagittool.protectedBranches')) && this.schedulePush(), null, this.disposables);
     // `ideagittool.operation` enables Abort / Continue / Skip in the command palette and menus.
     const updateContext = () => {
       const busy = ctx.repos.repositories.find(r => r.detectOperation() !== 'none');
@@ -74,15 +76,18 @@ export class BranchesTab implements vscode.Disposable {
     const cfg = settings();
     const sync = syncControl(this.ctx);
     const out: BranchesRepo[] = await Promise.all(
-      repos.map(async r => ({
-        root: r.root,
-        name: repositoryLabel(r, repos),
-        branch: r.info.branch,
-        headHash: r.info.headHash,
-        operation: r.detectOperation(),
-        recent: await recentBranches(r),
-        refs: r.refs.filter(x => x.type !== 'HEAD' && x.type !== 'stash').map(toBranchRef),
-      })),
+      repos.map(async r => {
+        const blocked = deletionGuard(r);
+        return {
+          root: r.root,
+          name: repositoryLabel(r, repos),
+          branch: r.info.branch,
+          headHash: r.info.headHash,
+          operation: r.detectOperation(),
+          recent: await recentBranches(r),
+          refs: r.refs.filter(x => x.type !== 'HEAD' && x.type !== 'stash').map(ref => toBranchRef(ref, blocked(ref))),
+        };
+      }),
     );
     let common: BranchRef[] = [];
     if (sync && repos.length > 1) {
@@ -93,6 +98,7 @@ export class BranchesTab implements vscode.Disposable {
         common.push({
           ...ref,
           upstream: displayUpstream(ref, matches),
+          deleteDisabled: ref.deleteDisabled || matches.some(r => r.deleteDisabled),
           current: ref.type === 'local' && out.every(repo => repo.branch === ref.name),
           favorite: !!ref.favorite && matches.every(r => r.favorite),
           ahead: undefined,
@@ -143,7 +149,14 @@ export class BranchesTab implements vscode.Disposable {
 
   private async refActions(p: RefAddress) {
     const { repo, ref, roots } = this.resolve(p);
-    return refActionsFor(repo, ref, { repos: roots ? this.ctx.repos.repositories : undefined, mac: MAC });
+    const repos = roots ? this.ctx.repos.repositories : undefined;
+    const actions = await refActionsFor(repo, ref, { repos, mac: MAC });
+    const remove = actions.find(a => a.action === 'ideagittool.branch.delete');
+    if (remove) remove.disabled = (repos ?? [repo]).some(r => {
+      const target = r.refs.find(item => item.fullName === ref.fullName);
+      return !target || deletionGuard(r)(target);
+    });
+    return actions;
   }
 
   private async runRef(p: RefAddress & { action: string }) {

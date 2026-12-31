@@ -5,3 +5,4 @@ import './chunkDialogs';
 import './stashDialogs';
 import './conflictsDialog';
 import './createPatchDialog';
+import './threeVersions';
