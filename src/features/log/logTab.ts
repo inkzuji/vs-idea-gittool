@@ -1,5 +1,6 @@
 import { ensureUnprotected } from '../ops/protection';
 import { runRefAction } from '../ops/branches';
+import { deleteBranches, type DeleteTarget } from '../ops/branchDeletion';
 import { logHash } from '../../shared/logIdentity';
 import { repositoryLabel } from '../../shared/repositoryLabel';
 import * as path from 'node:path';
@@ -154,6 +155,7 @@ export class LogTab implements vscode.Disposable {
       commitAction: (p: { id: string; hashes: string[]; arg?: string }) => this.commitAction(p.id, p.hashes, p.arg),
       changeAction: (p: { id: string; changes: Change[]; left: string; right: string; hashes: string[] }) => this.changeAction(p.id, p.changes, p.left, p.right, p.hashes),
       branchAction: (p: { id: string; name: string; type: string; root?: string; roots?: string[] }) => this.branchAction(p.id, p.name, p.type, p.root, p.roots),
+      deleteBranches: (targets: DeleteTarget[]) => deleteBranches(this.ctx, targets),
       command: (p: { id: string; args?: unknown }) => vscode.commands.executeCommand(p.id, p.args),
       pickPaths: () => this.pickPaths(),
       pickDate: (p: { which: 'since' | 'until' }) => this.pickDate(p.which),

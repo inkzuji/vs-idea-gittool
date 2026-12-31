@@ -22,6 +22,7 @@ export const workspace = {
     },
   },
   getConfiguration: () => ({ get: (_k: string, d: unknown) => d }),
+  onDidChangeConfiguration: () => ({ dispose() {} }),
   createFileSystemWatcher: () => ({ onDidChange() {}, onDidCreate() {}, onDidDelete() {}, dispose() {} }),
   onDidChangeWorkspaceFolders: () => ({ dispose() {} }),
   workspaceFolders: [],
@@ -35,7 +36,11 @@ export const ProgressLocation = { Notification: 15, Window: 10 };
 export const ViewColumn = { Active: -1, Beside: -2, One: 1, Two: 2, Three: 3, Four: 4, Five: 5, Six: 6, Seven: 7, Eight: 8, Nine: 9 };
 export const ConfigurationTarget = { Global: 1, Workspace: 2, WorkspaceFolder: 3 };
 export const commands = { executeCommand: async (): Promise<unknown> => undefined };
-export const window = { showWarningMessage: async () => undefined, createOutputChannel: () => ({ appendLine() {}, show() {} }) };
+export const window = {
+  onDidChangeActiveColorTheme: () => ({ dispose() {} }),
+  showWarningMessage: async () => undefined,
+  createOutputChannel: () => ({ appendLine() {}, show() {} }),
+};
 export const l10n = {
   bundle: undefined,
   t: (message: string, ...args: unknown[]) => message.replace(/\{(\d+)\}/g, (m, i) => (i < args.length ? String(args[i]) : m)),

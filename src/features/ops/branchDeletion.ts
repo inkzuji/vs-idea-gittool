@@ -31,8 +31,8 @@ function group<T, K>(items: T[], key: (item: T) => K) {
   return groups;
 }
 
-function label(b: DeleteTarget, repository = repositoryName(b.root)) {
-  return [repository, b.type === 'local' ? translate('Local') : '', b.name].filter(Boolean).join(' · ');
+function label(b: DeleteTarget, repository = repositoryName(b.root), showLocal = true) {
+  return [repository, showLocal && b.type === 'local' ? translate('Local') : '', b.name].filter(Boolean).join(' · ');
 }
 
 // Read the actual refs, including worktree occupancy and the configured upstream even after pruning.
@@ -93,35 +93,42 @@ async function prepare(ctx: Ctx, targets: DeleteTarget[], errors: string[]) {
   return ready;
 }
 
+function deletionTitle(local: number, remote: number) {
+  if (!remote) return local === 1 ? translate('Delete Local Branch') : translate('Delete Local Branches');
+  if (!local) return remote === 1 ? translate('Delete Remote Branch') : translate('Delete Remote Branches');
+  return translate('Delete branches? Local: {0}, remote: {1}', local, remote);
+}
+
 async function confirmDeletion(items: Branch[], errors: string[]) {
-  const unsafe = items.filter(b => b.unmerged);
+  const remote = items.filter(b => b.type === 'remote').length;
+  const local = items.length - remote;
+  const mixed = local > 0 && remote > 0;
   const safe = items.filter(b => !b.unmerged);
+  const hasUnmerged = safe.length < items.length;
   const repos = [...new Set(items.map(b => b.repo))];
-  const list = items.map(b => {
-    const name = label(b, repos.length > 1 ? repositoryLabel(b.repo, repos) : '');
+  const lines = items.map(b => {
+    const name = label(b, repos.length > 1 ? repositoryLabel(b.repo, repos) : '', mixed);
     if (!b.unmerged) return name;
     return b.unmerged === 1 ? translate('{0} — {1} unmerged commit', name, b.unmerged) : translate('{0} — {1} unmerged commits', name, b.unmerged);
   });
-  const remote = items.filter(b => b.type === 'remote').length;
-  const summary = translate('Delete branches? Local: {0}, remote: {1}', items.length - remote, remote);
-  const lines = [...list];
   if (errors.length) lines.push(translate('Skipped: {0}', errors.length));
+  const title = deletionTitle(local, remote);
   const detail = [
-    remote && translate('Remote deletion affects other collaborators.'),
-    unsafe.length && translate('Force deletion may discard unmerged commits.'),
-    lines.length > 12 ? translate('Review all {0} entries in the Git console.', lines.length) : lines.join('\n'),
+    mixed && translate('Remote deletion affects other collaborators.'),
+    hasUnmerged && translate('Force deletion may discard unmerged commits.'),
+    lines.join('\n'),
   ].filter(Boolean).join('\n\n');
-  if (lines.length > 12) {
-    const output = getOutputChannel();
-    output.appendLine([summary, ...lines].join('\n'));
-    output.show(true);
-  }
-  const normal = unsafe.length ? translate('Delete merged local ({0}) and remote ({1})', safe.length - remote, remote) : translate('Delete');
-  const force = translate('Force Delete All');
   const cancel = { title: translate('Cancel'), isCloseAffordance: true };
-  const buttons: vscode.MessageItem[] = safe.length ? [{ title: normal }] : [cancel];
-  if (unsafe.length) buttons.push({ title: force });
-  const choice = await vscode.window.showWarningMessage(summary, { modal: true, detail }, ...buttons);
+  if (!hasUnmerged) {
+    const action = { title: items.length === 1 ? translate('Delete') : translate('Delete All') };
+    const choice = await vscode.window.showWarningMessage(title, { modal: true, detail }, action, cancel);
+    return choice?.title === action.title ? items : [];
+  }
+
+  const normal = mixed ? translate('Delete merged local ({0}) and remote ({1})', safe.length - remote, remote) : translate('Delete Merged Only ({0})', safe.length);
+  const force = translate('Force Delete All');
+  const buttons: vscode.MessageItem[] = safe.length ? [{ title: normal }, { title: force }, cancel] : [cancel, { title: force }];
+  const choice = await vscode.window.showWarningMessage(title, { modal: true, detail }, ...buttons);
   if (choice?.title === normal) return safe;
   if (choice?.title === force) return items;
   return [];
