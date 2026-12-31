@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.7.0
+
+### Changed behaviour
+
+- Update Project and smart operations now use Shelf by default. When changes are staged, they use Stash to preserve the index separately from the working tree.
+- Cherry-picking commits published to protected branches adds the source hash by default. Turn this off with `ideagittool.cherryPick.addSource`.
+- With the staging area enabled, `ideagittool.commit.allWhenEmpty` lets you commit all tracked changes when nothing is staged or checked. This option is off by default.
+
+### Commit and Shelf
+
+- Use the editor gutter to stage a change, commit it, amend the last commit or move the change to another changelist. Partially staged files have separate selection and diff previews in Staged and Unstaged.
+- Configure a GPG signing key and additional commit checks, including cleanup and dependency diagnostics.
+- Amend checks protected commits before writing to any selected repository. Cherry-pick keeps the remaining selection across conflicts.
+- Move the Shelf to another folder, recover from an unavailable storage location and view stashes alongside shelves.
+
+### Git Log, branches and remotes
+
+- Open a log from a Git command, linearize merges and display GitHub Checks. Regular log tabs can reuse cached history pages.
+- Clean up local branches, confirm force deletion of unmerged branches and restore deleted local branches during the session.
+- Push selected commits onto the fetched remote branch. Review file changes across multiple commits in Push and Update Info. Rebased local commits are excluded from incoming updates.
+- Configure tag fetching and optionally sync protected branch names from GitHub.
+
 ## 0.6.0
 
 ### Changed behaviour
